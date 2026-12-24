@@ -34,6 +34,8 @@ const (
 type waitingLogs struct {
 	spool *logspool.Store // nil on a gateway that keeps no logs in Redis
 	key   []byte
+	// longestCall is how long a request can run.
+	longestCall time.Duration
 
 	// turn is held by the one that reads the waiting logs, and with it last, what
 	// was read before. The logs can be many and each org asks for them, so they
@@ -46,8 +48,8 @@ type waitingLogs struct {
 	unreadable atomic.Bool
 }
 
-func newWaitingLogs(spool *logspool.Store, key []byte) *waitingLogs {
-	return &waitingLogs{spool: spool, key: key, turn: make(chan struct{}, 1)}
+func newWaitingLogs(spool *logspool.Store, key []byte, longestCall time.Duration) *waitingLogs {
+	return &waitingLogs{spool: spool, key: key, longestCall: longestCall, turn: make(chan struct{}, 1)}
 }
 
 // spendQuery is one read of the recorded spend.
@@ -81,6 +83,29 @@ func (w *waitingLogs) addTo(ctx context.Context, q spendQuery) (*tenant.SpendSum
 		case <-time.After(wait):
 		}
 	}
+}
+
+// recordedAfter is how long after a request ended its log is surely with the
+// control plane, unless it waits in Redis. It is sent within seconds.
+const recordedAfter = time.Hour
+
+// recorded is the time before which every request's log is with the control plane
+// (tenant.SpendReader.Read). None is known to be when the logs that wait cannot be
+// read.
+func (w *waitingLogs) recorded(ctx context.Context) time.Time {
+	until := time.Now().Add(-recordedAfter)
+	if w == nil {
+		return until
+	}
+	until = until.Add(-w.longestCall)
+	if w.spool == nil {
+		return until
+	}
+	raw, err := w.now(ctx)
+	if err != nil {
+		return time.Time{}
+	}
+	return raw.Oldest(until)
 }
 
 // tryAddTo is addTo with one read. It reports whether logs were delivered

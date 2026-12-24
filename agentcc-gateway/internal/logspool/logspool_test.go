@@ -62,9 +62,9 @@ func batch(t *testing.T, entries ...json.RawMessage) *Batch {
 	return b
 }
 
-func spendOf(t *testing.T, s *Store, period string) *Spend {
+func spendOf(t *testing.T, s Spool, period string) *Spend {
 	t.Helper()
-	raw, err := s.Snapshot(context.Background(), testKey)
+	raw, err := s.Snapshot(context.Background(), nil, testKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,8 +287,8 @@ func TestMergeAddsWhatOnlyTheSpoolKnows(t *testing.T) {
 		"org-a": {TotalSpend: 10, PerKey: map[string]float64{"key-1": 4}, PerUser: map[string]float64{}, PerModel: map[string]float64{"m-1": 10}},
 	}}
 	x := &Spend{}
-	x.add("org-a", "key-1", "user-1", "m-1", 2)
-	x.add("org-b", "key-9", "", "m-2", 3)
+	x.add(SpendLine{Org: "org-a", KeyID: "key-1", UserID: "user-1", Model: "m-1", Cost: 2})
+	x.add(SpendLine{Org: "org-b", KeyID: "key-9", Model: "m-2", Cost: 3})
 	got := Merge(s, x, "monthly", PeriodStart("monthly", time.Now()))
 	a, b := got.Orgs["org-a"], got.Orgs["org-b"]
 	if a.TotalSpend != 12 || a.PerKey["key-1"] != 6 || a.PerUser["user-1"] != 2 || a.PerModel["m-1"] != 12 {
@@ -319,7 +319,7 @@ func TestKeyNamesHoldNoIDs(t *testing.T) {
 	if err != nil || len(keys) == 0 {
 		t.Fatalf("keys = %v, %v", keys, err)
 	}
-	fixed := regexp.MustCompile(`^` + regexp.QuoteMeta(s.prefix) + `(b|t|d|s|bytes|lease|tomb:(\d+|total))$`)
+	fixed := regexp.MustCompile(`^` + regexp.QuoteMeta(s.prefix) + `(b|t|d|s|bytes|lease|tomb:(\d+|total|ids))$`)
 	for _, k := range keys {
 		if !fixed.MatchString(k) {
 			t.Errorf("key %q is not a fixed name", k)

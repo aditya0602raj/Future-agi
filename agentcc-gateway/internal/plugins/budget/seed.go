@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"log/slog"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -146,47 +147,40 @@ func (r *StartupRestore) claimWithPeriodWithRestoreState(orgID string) (string, 
 }
 
 // OrgBudgetPeriods returns the distinct canonical periods configured on an
-// org's enabled budgets (org, key, and user levels). Returns nil when budgets
-// are disabled or the org has no active limits.
+// org's enabled budgets, at every level. Returns nil when budgets are disabled
+// or the org has no active limits.
 func (p *Plugin) OrgBudgetPeriods(orgID string) []string {
 	if p.tenantStore == nil || orgID == "" {
 		return nil
 	}
 	orgCfg := p.tenantStore.Get(orgID)
-	if orgCfg == nil || orgCfg.Budgets == nil || !orgCfg.Budgets.Enabled {
+	if orgCfg == nil {
 		return nil
 	}
-	budgets := orgCfg.Budgets
-	seen := make(map[string]bool)
+	return orgBudgetPeriods(orgCfg.Budgets, false)
+}
+
+// orgBudgetPeriods lists the distinct canonical periods of an org's enabled
+// budgets that have a limit, or of the blocking ones only.
+func orgBudgetPeriods(budgets *tenant.BudgetsConfig, blocking bool) []string {
+	if budgets == nil || !budgets.Enabled {
+		return nil
+	}
 	var periods []string
-	add := func(raw string) {
-		cp := budgetpkg.CanonicalPeriod(restorePeriod(budgets, raw))
-		if !seen[cp] {
-			seen[cp] = true
-			periods = append(periods, cp)
+	add := func(limit float64, action, raw string) {
+		if limit <= 0 || blocking && action != tenant.BudgetActionBlock {
+			return
+		}
+		if period := budgetpkg.CanonicalPeriod(restorePeriod(budgets, raw)); !slices.Contains(periods, period) {
+			periods = append(periods, period)
 		}
 	}
-	if budgets.OrgLimit > 0 {
-		add(budgets.OrgPeriod)
-	}
-	for _, lc := range budgets.Keys {
-		if lc != nil && lc.Limit > 0 {
-			add(lc.Period)
-		}
-	}
-	for _, lc := range budgets.Users {
-		if lc != nil && lc.Limit > 0 {
-			add(lc.Period)
-		}
-	}
-	for _, lc := range budgets.Teams {
-		if lc != nil && lc.Limit > 0 {
-			add(lc.Period)
-		}
-	}
-	for _, lc := range budgets.Tags {
-		if lc != nil && lc.Limit > 0 {
-			add(lc.Period)
+	add(budgets.OrgLimit, budgets.OrgBudgetAction(), budgets.OrgPeriod)
+	for _, levels := range []map[string]*tenant.BudgetLevelConfig{budgets.Keys, budgets.Users, budgets.Teams, budgets.Tags} {
+		for _, lc := range levels {
+			if lc != nil {
+				add(lc.Limit, lc.LevelAction(), lc.Period)
+			}
 		}
 	}
 	return periods
@@ -202,22 +196,23 @@ func (p *Plugin) SeedOrgFromSummary(orgID string, summary *tenant.SpendSummary) 
 	if !summary.CurrentAt(now) {
 		return false
 	}
-	spend, ok := summary.Orgs[orgID]
-	if !ok {
+	if _, ok := summary.Orgs[orgID]; !ok {
 		return false
 	}
 	orgCfg := p.tenantStore.Get(orgID)
 	if orgCfg == nil || orgCfg.Budgets == nil || !orgCfg.Budgets.Enabled {
 		return false
 	}
-	p.seedOrgSpend(orgID, orgCfg.Budgets, summary.Period, now, spend)
+	p.SeedDoubt(orgID, summary)
+	p.seedOrgSpend(orgID, orgCfg.Budgets, summary.Period, now, summary.Certain().Orgs[orgID])
 	return true
 }
 
 // ReseedOrg refreshes an org's budget counters from current-period spend for
 // every configured budget period (skipping skipPeriod when already seeded).
 // Call this when an org enables budgets or changes its limit/period mid-period
-// so already-recorded spend is enforced immediately.
+// so already-recorded spend is enforced immediately. While the start-up seed
+// holds budgets, it ends the hold of this org for each period it seeds.
 func (p *Plugin) ReseedOrg(orgID, skipPeriod string, load func(period string) *tenant.SpendSummary) {
 	if load == nil {
 		return
@@ -231,6 +226,11 @@ func (p *Plugin) ReseedOrg(orgID, skipPeriod string, load func(period string) *t
 		}
 		if summary := load(period); summary != nil {
 			p.SeedOrgFromSummary(orgID, summary)
+			// An org that has spent nothing is not in the summary: that is
+			// known then too.
+			if summary.CurrentAt(time.Now()) {
+				p.SpendSeedRead(orgID, period)
+			}
 		}
 	}
 }
@@ -318,9 +318,9 @@ func (p *Plugin) seedOrgSpend(orgID string, budgets *tenant.BudgetsConfig, summa
 //
 // cmd/agentcc/main.go reads the summary for the gateway's default period
 // (budgets.default_period, else monthly: seedPeriod), so a counter is seeded
-// only when it counts over that period; a counter of another period starts
-// from the gateway's start. The org level is seeded for every org, its
-// budgets on, off or not set, as it is counted for every org
+// only when it counts over that period; a counter of another period is seeded
+// from that period's summary (SeedOrgFromSummary). The org level is seeded for
+// every org, its budgets on, off or not set, as it is counted for every org
 // (recordOrgHierarchicalSpend). A seed never lowers what the gateway has
 // already counted in the same period.
 func (p *Plugin) SeedOrgSpend(orgID string, summary OrgSpendSummary) {
@@ -443,6 +443,12 @@ func (p *Plugin) seedPeriod() string {
 	return "monthly"
 }
 
+// SeedsEveryOrgIn reports whether every org's spend is counted in the period, so
+// that SeedOrgSpend seeds it: it is the gateway's default one.
+func (p *Plugin) SeedsEveryOrgIn(period string) bool {
+	return budgetpkg.CanonicalPeriod(period) == budgetpkg.CanonicalPeriod(p.seedPeriod())
+}
+
 // seedCounter sets a counter to the seed for the current period. A counter
 // already in that period keeps the larger of what it counted and the seed,
 // in total and per model: both count real spend, the seed from the request
@@ -454,19 +460,25 @@ func seedCounter(bc *orgBudgetCounter, period string, now time.Time, totalSpend 
 	bc.mu.Lock()
 	defer bc.mu.Unlock()
 
+	if !bc.startSeed(period, now) {
+		return // a live request already advanced this counter past the snapshot
+	}
+	bc.doubts.Raise(&bc.totalSpend, bc.modelSpend, budgetpkg.Spend{Total: totalSpend, Models: modelSpend}, 0)
+}
+
+// startSeed makes the counter count in the period of a seed at now. It reports
+// false when the counter is in a later one already. Caller must hold bc.mu.
+func (bc *orgBudgetCounter) startSeed(period string, now time.Time) bool {
 	start := budgetpkg.PeriodStart(period, now)
 	// Compared in the seed's period: a counter that counted a shorter one, before
 	// the budget's period was changed, started later without being past it.
 	if budgetpkg.PeriodStart(period, bc.periodStart).After(start) {
-		return // a live request already advanced this counter past the snapshot
+		return false
 	}
 	bc.roll(period, now)
 	if bc.modelSpend == nil {
 		bc.modelSpend = make(map[string]float64)
 	}
 	bc.periodStart = start
-	bc.totalSpend = max(bc.totalSpend, totalSpend)
-	for m, s := range modelSpend {
-		bc.modelSpend[m] = max(bc.modelSpend[m], s)
-	}
+	return true
 }

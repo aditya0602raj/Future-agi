@@ -1,8 +1,11 @@
 import contextlib
 import contextvars
 import copy
+import functools
+import ipaddress
 import re
 import secrets
+import string
 import time
 import uuid
 from collections import Counter
@@ -26,6 +29,7 @@ from agentcc.guardrail_config_validation import (
     guardrails_remediation_error,
     mask_guardrail_config_secrets,
     redact_action_error,
+    redaction_pattern_error,
     runtime_check_actions,
 )
 from agentcc.guardrail_settings import (
@@ -48,6 +52,7 @@ from agentcc.services.budget_validation import (
     match_budget_keys,
 )
 from agentcc.services.config_push import field_input_names
+from agentcc.services.mcp_default_server import policy_members
 from agentcc.services.org_config_secrets import (
     MASKED_SECTIONS,
     mask_guardrail_secrets,
@@ -55,6 +60,7 @@ from agentcc.services.org_config_secrets import (
 )
 from agentcc.services.outbound_settings import (
     ENCRYPTED_SENTINEL,
+    alert_rule_windows_error,
     alerting_settings_error,
     guardrail_settings_error,
 )
@@ -92,6 +98,88 @@ def mcp_server_id_error(mcp: object, *, stored_mcp: object = None) -> str | None
                 f"mcp.servers.{server_id}: "
                 f"a server id must match {_MCP_SERVER_ID.pattern}"
             )
+    return None
+
+
+def privacy_patterns_error(
+    privacy: object, *, remedy: str = "Correct it or remove it."
+) -> str | None:
+    """Return an error naming the first redaction pattern the gateway cannot run.
+
+    Checked only while the patterns are in use, so redaction with a bad pattern
+    stored can still be turned off or moved to another mode.
+    """
+    if not isinstance(privacy, dict):
+        return None
+    try:
+        enabled = _ENABLED.validate_python(privacy.get("enabled"))
+    except ValueError:
+        # Null is off; the gateway contract refuses any other value.
+        enabled = False
+    if not enabled or privacy.get("mode") not in (None, "", "patterns"):
+        return None
+    for key in ("redact_patterns", "redactPatterns"):
+        entries = privacy.get(key)
+        if not isinstance(entries, list):
+            continue
+        for number, entry in enumerate(entries, 1):
+            pattern = entry.get("pattern") if isinstance(entry, dict) else None
+            if not isinstance(pattern, str):
+                continue
+            if reason := redaction_pattern_error(pattern):
+                name = entry.get("name")
+                label = f"'{str(name)[:64]}'" if name else f"number {number}"
+                return (
+                    f"Redaction pattern {label} cannot run on the gateway: "
+                    f"{reason}. {remedy}"
+                )
+    return None
+
+
+def _gateway_reads_ip(entry: object) -> bool:
+    """Whether the gateway's IP list parser (ipacl.go parseCIDROrIP) reads ``entry``."""
+    if not isinstance(entry, str):
+        return False
+    address, slash, prefix = entry.strip(string.whitespace).partition("/")
+    # Python also reads an IPv6 zone and a netmask after the slash; Go does not.
+    if "%" in address or (slash and not (prefix.isascii() and prefix.isdigit())):
+        return False
+    try:
+        ipaddress.ip_network(f"{address}{slash}{prefix}", strict=False)
+    except ValueError:
+        return False
+    return True
+
+
+def ip_acl_error(
+    ip_acl: object,
+    *,
+    remedy: str = "Remove it, or enter it like 203.0.113.7 or 203.0.113.0/24.",
+) -> str | None:
+    """Return an error naming the first entry the gateway cannot use.
+
+    A list that is turned off is not checked: it blocks nothing, and one stored
+    with a bad entry must stay possible to turn off.
+    """
+    if not isinstance(ip_acl, dict):
+        return None
+    try:
+        enabled = _ENABLED.validate_python(ip_acl.get("enabled"))
+    except ValueError:
+        # Null is off; the gateway contract refuses any other value.
+        enabled = False
+    if not enabled:
+        return None
+    for key in ("allow", "deny"):
+        entries = ip_acl.get(key)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not _gateway_reads_ip(entry):
+                return (
+                    f"The IP {key} list has an entry that is not an IP address or "
+                    f"CIDR range: '{str(entry)[:64]}'. {remedy}"
+                )
     return None
 
 
@@ -711,6 +799,27 @@ class AgentccOrgConfigSerializer(serializers.ModelSerializer):
         ]
 
 
+def _allowed_as_stored(validate):
+    """Let through a section this save sends back just as it is stored.
+
+    The guardrail, cache and routing pages send every section with their own
+    change, so a value stored before a check existed must not refuse that
+    change. A section the save edits, turns on or brings back is checked.
+    """
+    section = validate.__name__.removeprefix("validate_")
+
+    @functools.wraps(validate)
+    def checked(self, value):
+        try:
+            return validate(self, value)
+        except serializers.ValidationError:
+            if not self._is_as_stored(section, value):
+                raise
+            return value
+
+    return checked
+
+
 class AgentccOrgConfigWriteSerializer(serializers.Serializer):
     """Serializer for creating a new org config version."""
 
@@ -734,6 +843,23 @@ class AgentccOrgConfigWriteSerializer(serializers.Serializer):
     change_description = serializers.CharField(
         required=False, default="", allow_blank=True
     )
+
+    def _is_as_stored(self, section, value):
+        """Whether ``value`` is the active version's ``section``, as a read
+        shows it: with each credential as the placeholder."""
+        org = self.context.get("organization")
+        if org is None:
+            return False
+        stored = (
+            AgentccOrgConfig.no_workspace_objects.filter(
+                organization=org, is_active=True, deleted=False
+            )
+            .values_list(section, flat=True)
+            .first()
+        )
+        if not isinstance(stored, dict):
+            return False
+        return value == stored or value == mask_org_config_secrets(section, stored)
 
     def validate_guardrails(self, value):
         if not isinstance(value, dict):
@@ -783,6 +909,7 @@ class AgentccOrgConfigWriteSerializer(serializers.Serializer):
             raise serializers.ValidationError("rate_limiting must be a JSON object")
         return value
 
+    @_allowed_as_stored
     def validate_budgets(self, value):
         if not isinstance(value, dict):
             raise serializers.ValidationError("budgets must be a JSON object")
@@ -834,6 +961,19 @@ class AgentccOrgConfigWriteSerializer(serializers.Serializer):
         if org is not None:
             key_error = budget_keys_validation_error(org, value)
             if key_error:
+                # The guardrail, cache and routing pages send the stored budgets
+                # back with their own change: refuse only identifiers they add.
+                stored_budgets = (
+                    AgentccOrgConfig.no_workspace_objects.filter(
+                        organization=org, is_active=True, deleted=False
+                    )
+                    .values_list("budgets", flat=True)
+                    .first()
+                )
+                key_error = budget_keys_validation_error(
+                    org, value, stored_budgets=stored_budgets
+                )
+            if key_error:
                 raise serializers.ValidationError({"keys": key_error})
         return value
 
@@ -842,22 +982,31 @@ class AgentccOrgConfigWriteSerializer(serializers.Serializer):
             raise serializers.ValidationError("cost_tracking must be a JSON object")
         return normalize_cost_tracking_config(value)
 
+    @_allowed_as_stored
     def validate_ip_acl(self, value):
         if not isinstance(value, dict):
             raise serializers.ValidationError("ip_acl must be a JSON object")
+        if reason := ip_acl_error(value):
+            raise serializers.ValidationError(reason)
         return value
 
+    @_allowed_as_stored
     def validate_alerting(self, value):
         if not isinstance(value, dict):
             raise serializers.ValidationError("alerting must be a JSON object")
         lookups = self.context.get("lookups")
-        if reason := alerting_settings_error(value, lookups=lookups):
+        reason = alerting_settings_error(value, lookups=lookups)
+        reason = reason or alert_rule_windows_error(value)
+        if reason:
             raise serializers.ValidationError(reason)
         return value
 
+    @_allowed_as_stored
     def validate_privacy(self, value):
         if not isinstance(value, dict):
             raise serializers.ValidationError("privacy must be a JSON object")
+        if reason := privacy_patterns_error(value):
+            raise serializers.ValidationError(reason)
         return value
 
     def validate_tool_policy(self, value):
@@ -886,6 +1035,7 @@ class AgentccOrgConfigWriteSerializer(serializers.Serializer):
             raise serializers.ValidationError("a2a must be a JSON object")
         return value
 
+    @_allowed_as_stored
     def validate_audit(self, value):
         if not isinstance(value, dict):
             raise serializers.ValidationError("audit must be a JSON object")
@@ -1659,7 +1809,11 @@ def refuse_connector_changes(value, stored):
     - A write that puts such a server in another virtual server, a new
       member or one whose server it gives a record, answers 400
       connector_server_not_own_virtual_server. A member stored before stays,
-      so a write that leaves it as it is passes.
+      so a write that leaves it as it is passes. The virtual server served at
+      /mcp may have every connector: the push gives it their approvals and
+      denied tools (mcp_default_server.with_connector_policies). It keeps
+      none once a write stops serving it there, unless it is a bundle (it has
+      a mode), which carries its own copy of them.
 
     A section that is not an object, or is empty, reads as {}. Raises
     ConnectorConfigRefused."""
@@ -1687,13 +1841,19 @@ def refuse_connector_changes(value, stored):
         for slug, server_id in _member_pairs(stored)
         if connector_catalog_ref(held.get(server_id)) is not None
     }
-    bundle_pairs = _BUNDLE_MEMBERS.get() or set()
+    held_vs = _mapping_of(stored.get("virtual_servers"))
+    held_pairs -= {
+        (slug, server_id)
+        for slug, server_id in policy_members(stored)
+        if not _mapping_of(held_vs.get(slug)).get("mode")
+    }
+    allowed_pairs = held_pairs | (_BUNDLE_MEMBERS.get() or set())
+    allowed_pairs |= policy_members(value)
     for slug, server_id in _member_pairs(value):
         if (
             server_id != slug
             and connector_catalog_ref(servers.get(server_id)) is not None
-            and (slug, server_id) not in held_pairs
-            and (slug, server_id) not in bundle_pairs
+            and (slug, server_id) not in allowed_pairs
         ):
             raise ConnectorConfigRefused(
                 connector_member_refused(server_id),
@@ -1739,9 +1899,12 @@ def refuse_connector_changes(value, stored):
         )
 
 
+def _mapping_of(value) -> Mapping:
+    return value if isinstance(value, Mapping) else {}
+
+
 def _section_servers(mcp) -> dict:
-    servers = mcp.get("servers")
-    return dict(servers) if isinstance(servers, Mapping) else {}
+    return dict(_mapping_of(mcp.get("servers")))
 
 
 def _member_pairs(mcp) -> list[tuple[str, str]]:

@@ -40,7 +40,7 @@ from __future__ import annotations
 import asyncio
 import math
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import timedelta
 from types import ModuleType
 
 from temporalio import activity, workflow
@@ -284,6 +284,16 @@ def _read_unit_ids(project, unit: str, window) -> list[str] | None:
     return ids or None
 
 
+def _held_facts(store, project, unit: str, unit_ids, window) -> dict:
+    """{unit id: its live fact's id} of the units discovery may read (the
+    window's when it draws its own sample), taken before it reads them: a
+    unit that has lost that fact by the time the reading is stored was
+    removed meanwhile."""
+    scope = {"unit_ids": set(unit_ids)} if unit_ids else {"window": window}
+    facts = store.facts(project, unit=unit, **scope)
+    return dict(facts.values_list("unit_id", "pk"))
+
+
 def _window(days_from: int = 0, days_to: int = WINDOW_DAYS, end=None):
     end = end or _now()
     return end - timedelta(days=days_to), end - timedelta(days=days_from)
@@ -323,14 +333,10 @@ def _distance(vector, centroid) -> float | None:
 
 
 def _parse_time(value):
-    if isinstance(value, datetime):
-        return value
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(str(value))
-    except ValueError:
-        return None
+    """The time with its zone; a stored span time without one is UTC."""
+    from tracer.services.analysis_retention import source_time
+
+    return source_time(value)
 
 
 def _quotes(reading: dict) -> list[dict]:
@@ -368,32 +374,39 @@ def _unit_data(project_id, unit: str, unit_ids: list[str], window) -> tuple:
         return {}, {}, {}
     if not unit_ids:
         return {}, {}, {}
+    from tracer.services.analysis_retention import AnalysisSourceExpired
+
     read = []
     for name in ("attrs_for_units", "metrics_for_units", "evals_for_units"):
         try:
             read.append(
                 getattr(unit_data, name)(str(project_id), unit, unit_ids, window) or {}
             )
+        except AnalysisSourceExpired:
+            # What was deleted can't be told apart now: the step is tried
+            # again, as when the units can't be loaded for the same reason.
+            raise
         except Exception:  # noqa: BLE001 - a fact is still written without them
             logger.exception("topics_enable_unit_data_unread", part=name)
             read.append({})
     return tuple(read)
 
 
-def _charge(organization, project, readings: dict, spend, lenses) -> None:
-    """Bills the units read with the model (never those read in basic mode,
-    CONTRACT Q2) on Topics' own credit line."""
+def _charge(organization, project, readings: dict, spend, lenses):
+    """Records what the units read with the model owe (never those read in
+    basic mode, CONTRACT Q2) on Topics' own credit line. Returns what sends
+    it to the usage meter, to call once the transaction is over, or None."""
     read = sum(1 for r in readings.values() if r.get("reading_mode") != "basic")
     if not read:
-        return
+        return None
     try:
         from ee.agenthub.topics import billing
     except ImportError:
-        return
+        return None
     from ee.agenthub.topics.drain import batch_source_id
 
     source = batch_source_id(project.pk, "setup", [*readings, *lenses])
-    billing.charge_units(organization, project, read, spend, source)
+    return billing.owe_units(organization, project, read, spend, source)
 
 
 # ─── Step 1: the first topics ────────────────────────────────────────────────
@@ -552,6 +565,7 @@ def run_enable_discover(input: dict) -> dict:
 
         billing.pause_for_credits(config)
         return {"topics": 0, "sampled": 0, "paused": True}
+    held = _held_facts(store, project, unit, unit_ids, window)
     discover = _discover()
     spend = Spend()
     try:
@@ -595,6 +609,7 @@ def run_enable_discover(input: dict) -> dict:
         if requested
         else _unit_data(project.id, unit, list(readings), window)
     )
+    send_charge = None
     with transaction.atomic():
         config = store.lock_for_write(project, config)
         sorted_by_lens: dict[str, dict] = {}
@@ -627,16 +642,20 @@ def run_enable_discover(input: dict) -> dict:
                 embed_model,
                 merge_only=bool(requested),
                 source_data=source_data,
+                held=held,
             )
             if not local:
-                _charge(organization, project, readings, spend, lens_ids)
+                send_charge = _charge(organization, project, readings, spend, lens_ids)
             if readings:
                 config.reading_mode = (
                     "basic"
-                    if any(r.get("reading_mode") == "basic" for r in readings.values())
+                    if all(r.get("reading_mode") == "basic" for r in readings.values())
                     else "model"
                 )
                 config.save(update_fields=["reading_mode", "updated_at"])
+    # The usage meter is on the network: never while the project is locked.
+    if send_charge is not None:
+        send_charge()
     if input.get("initial_ids"):
         _launch_layouts(project, config, None)
     logger.info(
@@ -662,11 +681,16 @@ def _write_facts(
     *,
     merge_only: bool,
     source_data: tuple,
+    held: dict | None = None,
 ) -> int:
     """A fact per read unit and its assignment per lens. On a new lens of a
     live project (``merge_only``) only that lens's reading and vector are
-    merged into the stored fact."""
+    merged into the stored fact. A unit that has lost the fact ``held`` names
+    (``_held_facts``) is left out, so what was removed does not come back.
+    None, like an empty ``held``, says that no unit had a fact before it was
+    read: none can have lost one, and every reading is stored."""
     try:
+        from ee.agenthub.insights.facets import says_nothing
         from tracer.services.topics import store
     except ImportError:
         raise _failure("store_unavailable", retry=True) from None
@@ -678,6 +702,7 @@ def _write_facts(
         for fact in store.facts(project, unit=unit, unit_ids=set(unit_ids))
     }
     attrs, metrics, evals = source_data
+    held = held or {}
     now = _now()
     written = 0
     for unit_id, reading in readings.items():
@@ -711,9 +736,9 @@ def _write_facts(
                 "sentiment": reading.get("sentiment"),
                 "feeling": str(reading.get("feeling") or ""),
                 "failure_present": bool(reading.get("failure_present")),
-                "failure_mode": str(reading.get("failure_mode") or "")[:255]
-                if reading.get("failure_mode") not in (None, "none")
-                else "",
+                "failure_mode": ""
+                if says_nothing(reading.get("failure_mode"))
+                else str(reading["failure_mode"])[:255],
                 "signals": _signals(reading),
                 "no_tool": bool(reading.get("no_tool")),
                 "silent_failure": bool(reading.get("silent_failure")),
@@ -731,7 +756,11 @@ def _write_facts(
             }
         if embed_model:
             fields["embed_model"] = embed_model
-        fact = store.upsert_fact(project, unit, unit_id, **fields)
+        fact = store.upsert_fact(
+            project, unit, unit_id, replaces=held.get(unit_id), **fields
+        )
+        if fact is None:
+            continue
         written += 1
         for lens_id in lens_ids:
             topic_id, sub_id, centroid = sorted_by_lens.get(lens_id, {}).get(

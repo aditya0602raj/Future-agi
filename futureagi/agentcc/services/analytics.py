@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.db.models import (
     Avg,
+    Case,
     Count,
     DecimalField,
     F,
@@ -24,6 +25,7 @@ from django.db.models import (
     Sum,
     TextField,
     Value,
+    When,
 )
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import (
@@ -39,11 +41,22 @@ from django.db.models.functions import (
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
-from agentcc.models.request_log import RequestLogTag
+from agentcc.models.request_log import AgentccRequestLog, RequestLogTag
 from agentcc.services.cost_pricing import (
     PRICED_LOG_Q,
     UNPRICED_LOG_Q,
     priced_total_or_none,
+)
+from agentcc.services.provider_label import (
+    BYOK,
+    MANAGED,
+    MANAGED_MODE_LABEL,
+    OWN_KEY_LABEL,
+)
+from agentcc.services.request_log_facts import (
+    REFUSED_CATEGORIES,
+    error_category_expression,
+    error_category_q,
 )
 
 # ---------------------------------------------------------------------------
@@ -77,7 +90,12 @@ _ERROR_FILTER = _ANALYTICS_ERROR_Q
 
 UNKNOWN_GROUP = "unknown"
 OTHER_GROUP = "Other"
-TAG_GROUPS = {tag.value for tag in RequestLogTag}
+BILLING_MODE_GROUP = "billing_mode"
+# Offered for errors only: no other request has a category.
+ERROR_CATEGORY_GROUP = "error_category"
+# The metadata keys a request can be grouped on: the caller's tags, and the
+# billing mode the gateway stamps on it.
+TAG_GROUPS = {BILLING_MODE_GROUP, *(tag.value for tag in RequestLogTag)}
 # Caller-set tags are unbounded; grouped usage keeps the busiest series.
 MAX_USAGE_TAG_GROUPS = 10
 USAGE_SUMMED_FIELDS = (
@@ -199,6 +217,16 @@ def _annotate_tag_group(queryset, group_by):
     """Expose a metadata tag as a column named after it, so it can be grouped on."""
     if group_by not in TAG_GROUPS:
         return queryset
+    if group_by == BILLING_MODE_GROUP:
+        # Named as the console names the two modes everywhere else.
+        return queryset.annotate(
+            billing_mode=Case(
+                When(metadata__billing_mode=MANAGED, then=Value(MANAGED_MODE_LABEL)),
+                When(metadata__billing_mode=BYOK, then=Value(OWN_KEY_LABEL)),
+                default=Value(UNKNOWN_GROUP),
+                output_field=TextField(),
+            )
+        )
     return queryset.annotate(
         **{
             group_by: Coalesce(
@@ -369,14 +397,18 @@ def get_overview_kpis(queryset, period_start, period_end, metric_buckets=None):
         else 0.0
     )
 
-    # P95 latency (Python-side)
+    # P95 latency (Python-side; read from stored rows only).
     latency_values = list(
         current_qs.order_by("latency_ms").values_list("latency_ms", flat=True)[
             :MAX_PERCENTILE_SAMPLE
         ]
     )
-    percentiles = _compute_percentiles(latency_values, (0.95,))
-    p95_latency = percentiles[0.95]
+    if latency_values:
+        p95_latency = _compute_percentiles(latency_values, (0.95,))[0.95]
+    elif total_requests > 0:
+        p95_latency = None
+    else:
+        p95_latency = 0.0
 
     # Active models
     if current_unstored and current_unstored["models"]:
@@ -425,8 +457,12 @@ def get_overview_kpis(queryset, period_start, period_end, metric_buckets=None):
             :MAX_PERCENTILE_SAMPLE
         ]
     )
-    prev_percentiles = _compute_percentiles(prev_latency_values, (0.95,))
-    prev_p95 = prev_percentiles[0.95]
+    if prev_latency_values:
+        prev_p95 = _compute_percentiles(prev_latency_values, (0.95,))[0.95]
+    elif prev_total > 0:
+        prev_p95 = None
+    else:
+        prev_p95 = 0.0
 
     if prev_unstored and prev_unstored["models"]:
         prev_active_models = len(
@@ -480,8 +516,12 @@ def get_overview_kpis(queryset, period_start, period_end, metric_buckets=None):
             "trend": _compute_trend(cache_hit_rate, prev_cache_hit_rate),
         },
         "p95_latency_ms": {
-            "value": round(p95_latency, 2),
-            "trend": _compute_trend(p95_latency, prev_p95),
+            "value": round(p95_latency, 2) if p95_latency is not None else None,
+            "trend": (
+                None
+                if p95_latency is None or prev_p95 is None
+                else _compute_trend(p95_latency, prev_p95)
+            ),
         },
         "active_models": {
             "value": active_models,
@@ -937,7 +977,14 @@ def get_error_breakdown(
     """Return error analysis with breakdown and timeseries."""
     TruncClass = get_trunc_class(granularity)
 
-    allowed_groups = {"status_code", "model", "provider", "error_message", *TAG_GROUPS}
+    allowed_groups = {
+        "status_code",
+        "model",
+        "provider",
+        "error_message",
+        ERROR_CATEGORY_GROUP,
+        *TAG_GROUPS,
+    }
     if group_by not in allowed_groups:
         group_by = "status_code"
 
@@ -962,6 +1009,12 @@ def get_error_breakdown(
     if group_by == "error_message":
         group_field = "error_truncated"
         error_qs = error_qs.annotate(error_truncated=Substr("error_message", 1, 100))
+    elif group_by == ERROR_CATEGORY_GROUP:
+        # Who stopped the request; an error stored without it is its own group.
+        group_field = group_by
+        error_qs = error_qs.annotate(
+            error_category=error_category_expression(UNKNOWN_GROUP)
+        )
     else:
         group_field = group_by
 
@@ -1369,10 +1422,10 @@ def get_guardrail_trends(queryset, start, end, granularity="hour"):
 # ---------------------------------------------------------------------------
 
 MAX_CHART_BUCKETS = 2000
+MAX_CHART_REQUESTS = 2_000_000
 MAX_ZONE_NAME_LENGTH = 64
 UTC_ZONE_NAME = "UTC"
 CALENDAR_GRANULARITIES = frozenset({"day", "week", "month"})
-REFUSED_CATEGORIES = ("denied", "budget", "rate_limit")
 
 
 class InvalidGranularity(ValueError):
@@ -1380,7 +1433,26 @@ class InvalidGranularity(ValueError):
 
 
 class ChartWindowTooLarge(ValueError):
-    """A chart window with more than MAX_CHART_BUCKETS buckets."""
+    """A chart window with more buckets or requests than a chart may read."""
+
+
+def check_volume_window(organization, period_start, period_end):
+    """Refuse a window with more than MAX_CHART_REQUESTS of the organization's
+    requests: every filter reads the window's rows, which takes too long.
+
+    The base manager reads the (organization, -started_at) index alone, so
+    looking does not cost what it refuses.
+    """
+    window = AgentccRequestLog._base_manager.filter(
+        organization=organization,
+        started_at__gte=period_start,
+        started_at__lte=period_end,
+    )
+    if window[MAX_CHART_REQUESTS : MAX_CHART_REQUESTS + 1].exists():
+        raise ChartWindowTooLarge(
+            f"This time range has more than {MAX_CHART_REQUESTS:,} requests, too "
+            "many for the chart. Choose a shorter time range."
+        )
 
 
 def parse_time_zone(query_params):
@@ -1491,15 +1563,7 @@ def get_request_volume(queryset, period_start, period_end, granularity, zone=UTC
         if granularity in CALENDAR_GRANULARITIES
         else trunc_cls("started_at", tzinfo=UTC)
     )
-    has_error_category = any(
-        f.name == "error_category" for f in queryset.model._meta.get_fields()
-    )
-    if has_error_category:
-        refused = Q(error_category__in=REFUSED_CATEGORIES)
-        not_refused = ~refused | Q(error_category__isnull=True)
-    else:
-        refused = Q(metadata__error_category__in=REFUSED_CATEGORIES)
-        not_refused = ~refused | Q(metadata__error_category__isnull=True)
+    refused = error_category_q(REFUSED_CATEGORIES)
 
     rows = list(
         queryset.filter(started_at__gte=period_start, started_at__lte=period_end)
@@ -1507,7 +1571,7 @@ def get_request_volume(queryset, period_start, period_end, granularity, zone=UTC
         .values("bucket")
         .annotate(
             request_count=Count("id"),
-            error_count=Count("id", filter=_ANALYTICS_ERROR_Q & not_refused),
+            error_count=Count("id", filter=_ANALYTICS_ERROR_Q & ~refused),
             refused_count=Count("id", filter=refused),
         )
         .order_by("bucket")

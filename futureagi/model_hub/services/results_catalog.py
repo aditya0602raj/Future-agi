@@ -31,6 +31,7 @@ from model_hub.services.experiment_run_writes import (
     dataset_version_comparison_key,
 )
 from model_hub.services.persisted_run_comparison import _bindings
+from model_hub.services.recorded_evaluators import pins_definition
 from model_hub.services.results_root_causes import pinned_metric_direction
 from model_hub.utils.workspace_scope import scoped_dataset_queryset
 from tfc.middleware.workspace_context import workspace_scope_is_empty
@@ -230,30 +231,30 @@ def validate_evaluators(dataset, runs):
         ):
             native_metrics.update(native_evaluator_metrics(dataset, run, pins))
             native_pins.extend(
-                (key, pin["evaluator_version_id"]) for key, pin in pins.items()
+                (key, pin["evaluator_version_id"], pins_definition(pin))
+                for key, pin in pins.items()
             )
         else:
             pairs.extend(pins.values())
     # A native pin is retired when its metric, template or pinned version was
-    # soft-deleted, as for external pins below; its scope was checked above.
+    # soft-deleted, as for external pins below; its scope was checked above. A
+    # pin on the evaluator's own definition (a built-in one) has no version row.
+    saved_pins = {version for _, version, definition in native_pins if not definition}
     native_versions = (
         {
             str(v.id): v
-            for v in EvalTemplateVersion._base_manager.filter(
-                id__in={version for _, version in native_pins}
-            )
+            for v in EvalTemplateVersion._base_manager.filter(id__in=saved_pins)
         }
-        if native_pins
+        if saved_pins
         else {}
     )
     native_retired = set()
-    for key, version in native_pins:
+    for key, version, definition in native_pins:
         pinned = native_versions.get(str(version))
         if (
             native_metrics[key].deleted
             or native_metrics[key].template.deleted
-            or pinned is None
-            or pinned.deleted
+            or (not definition and (pinned is None or pinned.deleted))
         ):
             native_retired.add((key, version))
     metric_ids = {p["metric_id"] for p in pairs}
@@ -269,7 +270,7 @@ def validate_evaluators(dataset, runs):
     versions = {
         str(v.id): v
         for v in EvalTemplateVersion._base_manager.filter(
-            id__in={p["evaluator_version_id"] for p in pairs}
+            id__in={p["evaluator_version_id"] for p in pairs if not pins_definition(p)}
         )
     }
     retired_pairs = set(native_retired)
@@ -280,8 +281,8 @@ def validate_evaluators(dataset, runs):
         )
         if (
             m is None
-            or v is None
-            or v.eval_template_id != m.template_id
+            or (v is None and not pins_definition(pair))
+            or (v is not None and v.eval_template_id != m.template_id)
             or pair.get("template_id", str(m.template_id)) != str(m.template_id)
         ):
             raise ResultsReadError("Evaluator not found on this dataset", 404)
@@ -294,8 +295,13 @@ def validate_evaluators(dataset, runs):
         if (
             m.organization_id not in (None, dataset.organization_id)
             or m.workspace_id not in (None, dataset.workspace_id)
-            or v.organization_id not in (None, dataset.organization_id)
-            or v.workspace_id not in (None, dataset.workspace_id)
+            or (
+                v is not None
+                and (
+                    v.organization_id not in (None, dataset.organization_id)
+                    or v.workspace_id not in (None, dataset.workspace_id)
+                )
+            )
             or (
                 not system
                 and (
@@ -305,7 +311,7 @@ def validate_evaluators(dataset, runs):
             )
         ):
             raise ResultsReadError("Evaluator not found on this dataset", 404)
-        if m.deleted or v.deleted or template.deleted:
+        if m.deleted or template.deleted or (v is not None and v.deleted):
             retired_pairs.add((pair["metric_id"], pair["evaluator_version_id"]))
     # Request-local display metadata only; no persisted state or execution grant.
     for run in runs:
@@ -415,19 +421,27 @@ def metric_shape(pin):
 def pinned_choice_scores(pin, metric=None):
     """The {label: score} map a choice pin scored with, for labels only, or None.
 
-    The pin's own map with the binding's choice-score edit laid over it, as
-    the evaluator applies them. A native pin keeps only a digest of its
-    binding config, so the live binding counts only while it is the one that
-    ran; a pin with no binding record proves no map. A multi-choice score is
-    the mean of the picked labels, so it never names one label. A label
+    The pin's own map; the binding's map only gives a score to a choice that
+    has none, as the evaluator applies them. A native pin keeps only a digest
+    of its binding config, so the live binding counts only while it is the one
+    that ran; a pin with no binding record proves no map. A multi-choice score
+    is the mean of the picked labels, so it never names one label. A label
     never gives a verdict or a direction.
     """
     from evaluations.engine.instance import choice_score_override
 
+    snapshot = pin.get("config_snapshot")
+    if snapshot is None and pin.get("explicit_pin"):
+        # A native pin names the version it ran and leaves its settings there.
+        version = getattr(metric, "pinned_version", None)
+        if version is not None and str(version.pk) == pin["evaluator_version_id"]:
+            snapshot = version.config_snapshot
     scores = pin.get("choice_scores")
+    if isinstance(snapshot, dict):
+        # As the evaluator reads a version: its own scores come first.
+        scores = scores or snapshot.get("choice_scores")
     if not isinstance(scores, dict) or not scores or "binding_config" not in pin:
         return None
-    snapshot = pin.get("config_snapshot")
     if (isinstance(snapshot, dict) and snapshot.get("multi_choice")) or getattr(
         getattr(metric, "template", None), "multi_choice", False
     ):
@@ -442,7 +456,27 @@ def pinned_choice_scores(pin, metric=None):
             return None
     else:
         config = binding
-    merged = {**scores, **(choice_score_override(config) or {})}
+    choices = snapshot.get("choices") if isinstance(snapshot, dict) else None
+    unscored = {c for c in choices or [] if isinstance(c, str)} - {*scores}
+    saved = choice_score_override(config) or {}
+    merged = {**scores, **{k: v for k, v in saved.items() if k in unscored}}
+    settings = config if isinstance(config, dict) else {}
+    run_config = settings.get("run_config")
+    if not isinstance(run_config, dict):
+        run_config = {}
+    own_map = run_config.get("choice_scores")
+    if isinstance(own_map, dict) and own_map:
+        from evaluations.decision_models import is_decision_model
+
+        template = getattr(metric, "template", None)
+        if is_decision_model(
+            run_config.get("model")
+            or settings.get("model")
+            or getattr(metric, "model", None)
+            or (getattr(template, "config", None) or {}).get("model")
+        ):
+            # A decision model scores with the map of its run settings.
+            merged = own_map
     if len(merged) > 100 or any(
         not isinstance(label, str)
         or not label.strip()

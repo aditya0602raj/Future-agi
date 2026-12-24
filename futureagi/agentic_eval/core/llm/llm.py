@@ -20,6 +20,7 @@ import requests
 import structlog
 from anthropic import AnthropicBedrock, AsyncAnthropic, AsyncAnthropicBedrock
 from clickhouse_driver import Client
+from clickhouse_driver.errors import ErrorCodes, ServerException
 from google import genai
 from google.genai.types import HttpOptions
 from openai import (
@@ -48,6 +49,7 @@ from agentic_eval.core.llm.provider_keys import (
 from agentic_eval.core.utils.functions import download_image_to_base64
 from agentic_eval.core.utils.model_config import ModelConfigs
 from agentic_eval.core_evals.fi_utils.token_count_helper import calculate_total_cost
+from agentic_eval.core_evals.run_prompt.model_pricing import platform_price_instant
 from model_hub.utils.azure_endpoints import normalize_azure_custom_model_config
 from model_hub.utils.custom_model_credentials import (
     API_KEY_REQUIRED,
@@ -160,17 +162,28 @@ def _is_gateway_timeout(exc: Exception) -> bool:
     return False
 
 
+# No install step creates llm_logs, so a new installation has no such table.
+# Once ClickHouse says so, completions stop connecting for it and look again
+# after this many seconds.
+_LLM_LOGS_RECHECK_SECONDS = 600
+_llm_logs_missing_until = 0.0
+
+
 def log_to_clickhouse(log_data: LogData) -> None:
     """
     Log LLM usage data to ClickHouse database.
 
+    Best-effort: a failure is logged and never raised. Nothing is sent while
+    the ``llm_logs`` table is known to be missing.
+
     Args:
         log_data: Dictionary containing log information including timestamp, model name,
                  service name, request/response bodies, token counts, and response time.
-
-    Raises:
-        Exception: If there's an error connecting to or writing to ClickHouse.
     """
+    global _llm_logs_missing_until  # noqa: PLW0603 - one process-wide retry time
+
+    if time.monotonic() < _llm_logs_missing_until:
+        return
     try:
         client = Client(**get_clickhouse_client_kwargs())
 
@@ -199,6 +212,10 @@ def log_to_clickhouse(log_data: LogData) -> None:
             },
         )
     except Exception as e:
+        if isinstance(e, ServerException) and e.code == ErrorCodes.UNKNOWN_TABLE:
+            _llm_logs_missing_until = time.monotonic() + _LLM_LOGS_RECHECK_SECONDS
+            logger.info("llm_usage_log_table_missing")
+            return
         logger.exception("Error logging to ClickHouse: %s", str(e))
         # Don't raise the exception to prevent disrupting the main flow
         # but log it for monitoring purposes
@@ -815,8 +832,12 @@ class LLM:
             return None
         from agentcc.services.platform_key import (
             build_platform_gateway_headers,
+            byok_gateway_routing_enabled,
             extract_plain_provider_key,
         )
+
+        if not byok_gateway_routing_enabled():
+            return None
 
         plain_key = extract_plain_provider_key(getattr(self, "api_key", None))
         has_gw_byok = False
@@ -1324,7 +1345,8 @@ class LLM:
     def _update_cost(self, response: Any = None, model_name: str | None = None) -> None:
         """
         Update cost statistics with the call just counted: its usage is priced
-        once, at the rates in force now and at the model it ran on, and added.
+        once, at the rates in force now (or those PLATFORM_AI_PRICES_AT holds)
+        and at the model it ran on, and added.
         The running usage is never priced again, so earlier calls keep their
         own rates and models. Each pricing rounds to six decimals, so a sum of
         calls can differ in its last decimals from one pricing of the total.
@@ -1341,7 +1363,9 @@ class LLM:
         if self._cost_is_unknown():
             return
         effective_model = model_name or self.model_name
-        catalog = calculate_total_cost(effective_model, added)
+        catalog = calculate_total_cost(
+            effective_model, added, at=platform_price_instant()
+        )
 
         if catalog.get("pricing_source") not in ("default", "unknown"):
             self._add_cost(catalog)
@@ -1638,7 +1662,13 @@ class LLM:
                     attempt=attempt,
                     payload={**payload, "messages": "[REDACTED]"},
                 )
-                self._raise_if_non_retryable_client_error(e)
+                if getattr(self, "api_key", None):
+                    # The caller's own key or request was refused: say so.
+                    self._raise_if_non_retryable_client_error(e)
+                elif self._is_non_retryable_client_error(e)[0]:
+                    # The platform's own model cannot answer. Another try
+                    # fails the same way; the fallback models may not.
+                    break
 
                 if self._should_try_alternate_format(
                     e, attempt, tried_alternate_format
@@ -2103,7 +2133,13 @@ class LLM:
                     attempt=attempt,
                     payload={**payload, "messages": "[REDACTED]"},
                 )
-                self._raise_if_non_retryable_client_error(e)
+                if getattr(self, "api_key", None):
+                    # The caller's own key or request was refused: say so.
+                    self._raise_if_non_retryable_client_error(e)
+                elif self._is_non_retryable_client_error(e)[0]:
+                    # The platform's own model cannot answer. Another try
+                    # fails the same way; the fallback models may not.
+                    break
 
                 if self._should_try_alternate_format(
                     e, attempt, tried_alternate_format

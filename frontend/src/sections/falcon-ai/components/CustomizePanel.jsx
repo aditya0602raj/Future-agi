@@ -33,8 +33,10 @@ import {
   discoverConnectorTools,
 } from "../hooks/useFalconAPI";
 import useFalconStore from "../store/useFalconStore";
+import { skillIcon } from "../helpers/skillIcon";
 import ToolsSkeleton from "./ToolsSkeleton";
 import ConnectorDetailError from "./ConnectorDetailError";
+import GatewayServerDetail, { isGatewayServer } from "./GatewayServerDetail";
 import { useConnectorToolPermissions } from "../hooks/useConnectorToolPermissions";
 import { useOAuthPopup } from "../hooks/useOAuthPopup";
 import OAuthSignInNotice from "./OAuthSignInNotice";
@@ -365,7 +367,10 @@ function SkillsListPanel({
               }}
             >
               <ListItemIcon sx={{ minWidth: 26, color: "inherit" }}>
-                <Iconify icon={skill.icon || "solar:star-linear"} width={14} />
+                <Iconify
+                  icon={skillIcon(skill.icon, "solar:star-linear")}
+                  width={14}
+                />
               </ListItemIcon>
               <ListItemText
                 primary={
@@ -1084,7 +1089,10 @@ function SkillDetailPanel({
               color: "primary.main",
             }}
           >
-            <Iconify icon={skill.icon || "solar:star-linear"} width={18} />
+            <Iconify
+              icon={skillIcon(skill.icon, "solar:star-linear")}
+              width={18}
+            />
           </Box>
           <Box>
             <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
@@ -1361,9 +1369,15 @@ function ConnectorDetailPanel({
       // pending when onSaved starts the saved connector's detail read.
       const { createConnector, updateConnector, authenticateConnector } =
         await import("../hooks/useFalconAPI");
-      const payload = { ...form };
-      // Don't send empty optional fields
-      if (!payload.api_key) delete payload.api_key;
+      const payload = { name: form.name, server_url: form.server_url };
+      // The connector API stores a token as a bearer credential; an empty
+      // field sends none, so a saved credential is kept.
+      const token = form.api_key.trim().replace(/^bearer\s+/i, "");
+      if (token) {
+        payload.auth_type = "bearer";
+        payload.auth_header_name = "Authorization";
+        payload.auth_header_value = token;
+      }
 
       let result;
       if (connector?.id) {
@@ -1615,6 +1629,10 @@ function ConnectorDetailPanel({
         </Box>
       </Box>
     );
+  }
+
+  if (isGatewayServer(connector)) {
+    return <GatewayServerDetail connector={connector} />;
   }
 
   const tools = connector.tools || connector.discovered_tools || [];
@@ -2240,7 +2258,9 @@ export default function CustomizePanel() {
       setToolError(null); // stale error from the previously selected connector
       setDetailError(null);
 
-      if (!item?.id) {
+      // A gateway server has no record in the connector API: its row is all
+      // there is to show here.
+      if (!item?.id || isGatewayServer(item)) {
         abandonDetailRequest();
         return;
       }

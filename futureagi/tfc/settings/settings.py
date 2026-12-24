@@ -170,6 +170,13 @@ TRACE_RETENTION_GRACE_DAYS = _bounded_env_int(
 # Empty on a single node; the cluster name ch25_apply_schema --cluster uses.
 TRACE_RETENTION_CH_CLUSTER = os.getenv("TRACE_RETENTION_CH_CLUSTER", "").strip()
 
+# Let the daily jobs org-data-retention-enforcement and agentcc-log-retention
+# apply windows that come from the billing plan, not only the ones an
+# organization chose. Has no effect outside Future AGI Cloud.
+RETENTION_ENFORCE_PLAN_WINDOWS = (
+    os.getenv("RETENTION_ENFORCE_PLAN_WINDOWS", "false").strip().lower() in _TRUTHY_ENV
+)
+
 # Optional ClickHouse cluster whose entries intentionally expose each physical
 # replica as one read shard. Dashboard heavy reads use it only after validating
 # the identifier in the query builder; an empty value keeps the local-table
@@ -280,6 +287,8 @@ CORS_ALLOW_HEADERS = (
         "idempotency-key",
         # Immutable Context continuations carry the credential-bound lease.
         "x-context-resolution",
+        # The web app names the unit of a run credit limit it saves.
+        "x-fi-credit-unit",
         "sentry-trace",
         "baggage",
         "traceparent",
@@ -1986,6 +1995,8 @@ RL_SESSION_REQUIRE_ISOLATION = _rl_flag("RL_SESSION_REQUIRE_ISOLATION", False)
 # in the platform's organization and are charged what the gateway logged. The organization is
 # this one when set, else the one holding AGENTCC_HARNESS_API_KEY; with neither, episodes are
 # charged the sandbox's own usage record. The settle waits this long for the gateway's log flush.
+# On Future AGI Cloud, setting it also turns on per-run sandbox gateway keys: a launch
+# that cannot get one is then refused (simulate.services.sandbox_ephemeral_key).
 RL_METERING_PLATFORM_ORG_ID = os.getenv("RL_METERING_PLATFORM_ORG_ID", "").strip()
 RL_METERING_SETTLE_DELAY_SECONDS = _rl_positive_int(
     "RL_METERING_SETTLE_DELAY_SECONDS", 120
@@ -2492,7 +2503,20 @@ FRONTEND_BASE_URL = (os.getenv("FRONTEND_URL", "").strip() or APP_BASE_URL).rstr
 
 # CORS: explicit origins, else the UI's own origins once it has a public URL,
 # else any origin (see tfc.utils.cors_defaults for why).
-from tfc.utils.cors_defaults import resolve_cors_policy  # noqa: E402
+from tfc.utils.cors_defaults import (  # noqa: E402
+    resolve_cors_policy,
+    wildcard_origin_regexes,
+)
+
+# The UI's origins the sign-in check trusts. The scheme of a bare APP_URL is a
+# guess: with ENV_TYPE=local behind a TLS proxy it is http, the browser's https.
+# A written http:// allows https too, as sign-in did up to v1.68; a written
+# https:// never adds http.
+_cors_trusted_origins = _split_env("EXTRA_CSRF_ORIGINS")
+if APP_URL:
+    _cors_trusted_origins.append(f"https://{APP_URL}")
+    if not _APP_URL_SCHEME:
+        _cors_trusted_origins.append(f"http://{APP_URL}")
 
 CORS_ALLOW_ALL_ORIGINS, CORS_ALLOWED_ORIGINS = resolve_cors_policy(
     explicit_origins=_split_env("CORS_ALLOWED_ORIGINS"),
@@ -2501,8 +2525,13 @@ CORS_ALLOW_ALL_ORIGINS, CORS_ALLOWED_ORIGINS = resolve_cors_policy(
     frontend_base_url=FRONTEND_BASE_URL,
     base_url=BASE_URL,
     is_local=_is_local or DEBUG,
+    trusted_origins=_cors_trusted_origins,
 )
 CORS_ORIGIN_ALLOW_ALL = CORS_ALLOW_ALL_ORIGINS
+# Only for the derived list: explicit origins and regexes stay exactly as set.
+if not (CORS_ALLOW_ALL_ORIGINS or _cors_origins or CORS_ALLOWED_ORIGIN_REGEXES):
+    # In place: CORS_ORIGIN_REGEX_WHITELIST is the same list.
+    CORS_ALLOWED_ORIGIN_REGEXES.extend(wildcard_origin_regexes(_cors_trusted_origins))
 
 # Where SSO sends the browser back to the UI.
 default_next_url = f"{APP_BASE_URL}/dashboard/develop"
@@ -2556,6 +2585,14 @@ def _saml_login_enabled() -> bool:
 
 
 SAML_LOGIN_ENABLED = _saml_login_enabled()
+# Temporary: on for the release that brings one-time sign-in codes, then to be
+# removed. A sign-in started by a page loaded before that release (it sends no
+# code marker, see saml2_auth/oauth_state.py) ends with the ?sso_token redirect
+# that page reads. A page that sends the marker never gets it. Off: every
+# sign-in ends with a one-time code.
+SSO_LEGACY_TOKEN_REDIRECT_ENABLED = _env_switch(
+    "SSO_LEGACY_TOKEN_REDIRECT_ENABLED", True
+)
 SAML_ATTEMPT_TTL_SECONDS = _saml_setting("SAML_ATTEMPT_TTL_SECONDS", 600, maximum=600)
 SAML_CANDIDATE_TTL_SECONDS = _saml_setting(
     "SAML_CANDIDATE_TTL_SECONDS", 60, maximum=120
@@ -2705,6 +2742,11 @@ ENABLE_INTEGRATIONS = os.getenv("ENABLE_INTEGRATIONS", "false").lower() == "true
 PROVIDER_KEY_AUTH_EMAIL_ENABLED = (
     os.getenv("PROVIDER_KEY_AUTH_EMAIL_ENABLED", "false").lower() == "true"
 )
+# Emails to organization owners and workspace admins when a plan limit or used-up
+# credits block their continuous evals. Each blocked eval records why either way.
+EVAL_BLOCK_EMAILS_ENABLED = (
+    os.getenv("EVAL_BLOCK_EMAILS_ENABLED", "false").strip().lower() == "true"
+)
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 AGENTCC_BILLING_REDIS_URL = os.getenv("AGENTCC_BILLING_REDIS_URL", "").strip()
@@ -2741,6 +2783,23 @@ USAGE_EVENTS_MAX_LEN = env_int("USAGE_EVENTS_MAX_LEN", 1_000_000, minimum=1)
 # restricts no org.
 RESTRICT_SIMULATE_TO_ENVIRONMENTS_CUTOFF = env_datetime(
     "RESTRICT_SIMULATE_TO_ENVIRONMENTS_CUTOFF", "2026-10-28T00:00:00Z"
+)
+
+
+def _platform_ai_prices_at(env, *, cloud):
+    """The last instant whose model prices the platform's own AI features
+    charge; None follows the price schedule. Unset or blank, Cloud keeps the
+    prices of 31 December 2026, a self-hosted install the current ones."""
+    name = "PLATFORM_AI_PRICES_AT"
+    value = env.get(name, "").strip()
+    if value.lower() == "current" or not (value or cloud):
+        return None
+    return env_datetime(name, env={name: value or "2026-12-31T23:59:59+00:00"})
+
+
+# The API and the workers must agree. The gateway and trace costs don't read it.
+PLATFORM_AI_PRICES_AT = _platform_ai_prices_at(
+    os.environ, cloud=is_cloud_env(CLOUD_DEPLOYMENT)
 )
 
 # Django Channels layer. CHANNEL_LAYER_BACKEND: auto (default) | memory | redis |
@@ -2903,6 +2962,25 @@ def _clickhouse_v2_connection(env, legacy):
     }
 
 
+# Every query type with a v2 builder (``_REGISTRY`` in
+# tracer/services/clickhouse/v2/dispatch.py), as compose and Helm list them.
+_CH25_QUERY_TYPES = (
+    "span_list,trace_list,session_list,voice_call_list,dashboard,monitor_metrics,"
+    "eval_metrics,filter_builder,trace_detail,annotation_labels"
+)
+
+
+def _ch25_query_types_v2_only(env):
+    """``CH25_QUERY_TYPES_V2_ONLY`` as set. Unset, it is every query type when
+    the legacy CDC chain is dropped: the v1 builders read the tables that drop
+    removes, so a process started without the variable would find none."""
+    value = env.get("CH25_QUERY_TYPES_V2_ONLY")
+    if value:
+        return value
+    dropped = (env.get("CH25_DROP_LEGACY_CDC_CHAIN") or "").strip().lower()
+    return _CH25_QUERY_TYPES if dropped in ("1", "true", "yes", "on") else ""
+
+
 # ─── ClickHouse 25.3 (v2) span store ────────────────────────────────────────
 # The new spans cluster (typed Maps + typed JSON; PLAN_V2_NO_CDC). Falls back
 # to the legacy CLICKHOUSE dict above for connection details if not set
@@ -2924,7 +3002,7 @@ CLICKHOUSE_V2 = {
     # Comma-separated query type names. See tracer/services/clickhouse/v2/shadow.py
     # for RoutingMode definitions. Anything not listed defaults to V1_ONLY.
     "QUERY_TYPES_V2_PRIMARY": os.getenv("CH25_QUERY_TYPES_V2_PRIMARY", ""),
-    "QUERY_TYPES_V2_ONLY": os.getenv("CH25_QUERY_TYPES_V2_ONLY", ""),
+    "QUERY_TYPES_V2_ONLY": _ch25_query_types_v2_only(os.environ),
     "QUERY_TYPES_SHADOW": os.getenv("CH25_QUERY_TYPES_SHADOW", ""),
     "QUERY_TYPES_DISABLED": os.getenv("CH25_QUERY_TYPES_DISABLED", ""),
 }
@@ -3318,8 +3396,15 @@ from . import refresh_cookie as _refresh_cookie  # noqa: E402
 MIDDLEWARE = _refresh_cookie.with_refresh_cookie_middleware(MIDDLEWARE)
 # One header more than the fixed-length tuple above, hence the ignore.
 CORS_ALLOW_HEADERS = _refresh_cookie.with_token_transport_header(CORS_ALLOW_HEADERS)  # type: ignore[assignment]
+# X-Request-ID: the web app shows it on an error, for support to look up.
 CORS_EXPOSE_HEADERS = list(
-    dict.fromkeys([*globals().get("CORS_EXPOSE_HEADERS", []), "X-FI-WS-Auth-Uid"])
+    dict.fromkeys(
+        [
+            *globals().get("CORS_EXPOSE_HEADERS", []),
+            "X-Request-ID",
+            "X-FI-WS-Auth-Uid",
+        ]
+    )
 )
 (
     FI_REFRESH_COOKIE_SAMESITE,

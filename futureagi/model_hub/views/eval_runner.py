@@ -15,7 +15,7 @@ import structlog
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import Error as DjangoDbError
 from django.db import close_old_connections, models, transaction
-from drf_yasg.utils import swagger_auto_schema
+from rest_framework.exceptions import APIException
 from rest_framework.generics import CreateAPIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
@@ -67,6 +67,7 @@ from model_hub.serializers.contracts import (
     DatasetEvalStatsResponseSerializer,
     ModelHubStringResultResponseSerializer,
 )
+from model_hub.serializers.dataset_summary import DatasetSummaryQuerySerializer
 from model_hub.serializers.develop_optimisation import UserEvalMetricSerializer
 from model_hub.serializers.eval_runner import (
     CustomEvalTemplateCreateSerializer,
@@ -74,6 +75,7 @@ from model_hub.serializers.eval_runner import (
     EvalUserTemplateSerializer,
 )
 from model_hub.services import eval_template_audit
+from model_hub.services.dataset_summary_scope import resolve_summary_row_ids
 from model_hub.services.eval_template_audit import audit_eval_template_change
 from model_hub.services.http_evaluation_fence import (  # noqa: E402
     fence_http_evaluation_write,
@@ -126,11 +128,11 @@ _UNSET = object()
 
 
 def _resolve_column_completion_status(column, dataset):
-    """Return ``(column_status, total, passed, error)`` from non-deleted cells."""
+    """Return ``(column_status, total, passed, error)`` from cells of live rows."""
     from django.db.models import Count, Q
 
     counts = Cell.objects.filter(
-        column=column, dataset=dataset, deleted=False
+        column=column, dataset=dataset, deleted=False, row__deleted=False
     ).aggregate(
         total=Count("id"),
         passed=Count("id", filter=Q(status=CellStatus.PASS.value)),
@@ -808,8 +810,9 @@ def _resolve_special_value(value, row, runner):
             epc = getattr(runner.experiment_dataset, "prompt_config", None)
             if epc:
                 messages = epc.get_messages()
-                # Resolved through the version ownership check.
-                tf = resolve_prompt_config(epc)["configuration"]["template_format"]
+                # Resolved through the version ownership check. An experiment
+                # from before the upgrade has no format.
+                tf = resolve_prompt_config(epc)["configuration"].get("template_format")
             else:
                 # Check if this is an agent experiment
                 eac = getattr(runner.experiment_dataset, "agent_config", None)
@@ -1351,10 +1354,10 @@ class EvaluationRunner:
         )
 
         use_working_copy = bool(getattr(self, "use_working_copy", False))
-        if not build_from_version_enabled() or use_working_copy:
-            return template
         if is_template_version_copy(template):
             return template
+        if not build_from_version_enabled() or use_working_copy:
+            return self._pinned_http_template(template)
 
         resolved_version = getattr(self, "_resolved_version", None)
         template_pk = getattr(template, "pk", None)
@@ -1400,6 +1403,21 @@ class EvaluationRunner:
             self._resolved_version = resolved_version
 
         return template_as_of_version(template, resolved_version)
+
+    def _pinned_http_template(self, template):
+        """An endpoint run records its evaluator's live pin: that version runs."""
+        version = getattr(self, "_resolved_version", None)
+        metric = getattr(self, "user_eval_metric", None)
+        if (
+            (getattr(self, "source_configs", None) or {}).get("http_context") is None
+            or version is None
+            or version.id != getattr(metric, "pinned_version_id", None)
+            or version.eval_template_id != template.pk
+        ):
+            return template
+        from evaluations.engine.instance import with_version_config
+
+        return with_version_config(template, version)
 
     def _runs_version(self, version):
         """Whether ``version`` is the version this run runs.
@@ -1550,9 +1568,10 @@ class EvaluationRunner:
 
         if self.is_only_eval and self.replace_column_id and not new_column:
             # Preserve existing cell values and value_infos across a full re-run
-            # so prior scores survive if re-evaluation fails mid-run.
+            # so prior scores survive if re-evaluation fails mid-run. Only rows
+            # that are evaluated: a deleted row's cell would stay Running.
             Cell.objects.filter(
-                column__id=self.replace_column_id, deleted=False
+                column__id=self.replace_column_id, deleted=False, row__deleted=False
             ).update(status=CellStatus.RUNNING.value)
             return Column.objects.get(id=self.replace_column_id)
 
@@ -1564,10 +1583,45 @@ class EvaluationRunner:
                 id=dataset.id
             )
 
+            # HTTP source labels can change without replacing their output IDs.
+            # Keep non-HTTP evaluation column behavior unchanged.
+            http_source = (
+                getattr(self.experiment_dataset, "legacy_prompt_config", None) or {}
+            ).get("target_type") == "http"
+            lookup = column_config
+            if http_source:
+                if column_config["source"] == SourceChoices.EVALUATION_REASON.value:
+                    from model_hub.services.http_reason_columns import (
+                        resolve_http_reason_twins,
+                    )
+
+                    metric_name = (
+                        self.user_eval_metric.name
+                        if self.user_eval_metric is not None
+                        else ""
+                    )
+                    reason = resolve_http_reason_twins(
+                        column_config,
+                        canonical_name=column_config["name"],
+                        historical_name=f"{metric_name}-{column_config['name']}",
+                    )
+                    if reason is not None:
+                        self.experiment_dataset.columns.add(reason)
+                        return reason
+                lookup = {
+                    "dataset": column_config["dataset"],
+                    "source": column_config["source"],
+                    "source_id": column_config["source_id"],
+                    "deleted": False,
+                    "defaults": {
+                        key: column_config[key] for key in ("name", "data_type")
+                    },
+                }
+
             # Now try to get or create the column
             # This is safe because we have the dataset locked
             try:
-                column, created = Column.objects.get_or_create(**column_config)
+                column, created = Column.objects.get_or_create(**lookup)
             except Exception:
                 # Another task created it between our check and create
                 # Retry to get the existing column
@@ -1578,6 +1632,17 @@ class EvaluationRunner:
                     deleted=False,
                 )
                 created = False
+
+            # Labels and result types are mutable attributes, not identity.
+            # Reuse the score/reason column (and its cells) after a source rename.
+            if http_source:
+                changed_fields = []
+                for field in ("name", "data_type"):
+                    if getattr(column, field) != column_config[field]:
+                        setattr(column, field, column_config[field])
+                        changed_fields.append(field)
+                if changed_fields:
+                    column.save(update_fields=changed_fields)
 
             if created:
                 # FIX: Set status to RUNNING for experiment eval columns.
@@ -1707,7 +1772,6 @@ class EvaluationRunner:
 
             # Also compute fallback cost for comparison logging
             _fallback_cost = 0
-            _fallback_pricing_source = ""
             try:
                 from agentic_eval.core_evals.fi_utils.token_count_helper import (
                     calculate_total_cost,
@@ -1721,13 +1785,8 @@ class EvaluationRunner:
                 )
                 _fallback = calculate_total_cost(_model, _token_usage)
                 _fallback_cost = _fallback.get("total_cost") or 0
-                _fallback_pricing_source = _fallback.get("pricing_source", "")
             except Exception:
                 pass
-
-            _pricing_source = (
-                eval_cost.get("pricing_source") or _fallback_pricing_source or ""
-            )
 
             logger.info(
                 "eval_cost_breakdown",
@@ -1740,11 +1799,6 @@ class EvaluationRunner:
                 token_usage=getattr(eval_instance, "token_usage", {}),
             )
 
-            credits = (
-                billing_config.calculate_ai_credits(actual_cost)
-                if billing_config
-                else 0
-            )
             emit_org_id = str(
                 self.organization_id
                 or (
@@ -1813,18 +1867,27 @@ class EvaluationRunner:
                                 else ""
                             )
                         ),
+                        "unit": "check" if _is_code_eval else "run",
+                        # One run on every plan. Plans sold before Pricing V2
+                        # pay one credit for it, whatever the model cost.
+                        "count_is_runs": True,
                         **token_usage_properties(_token_usage),
                     }
-                    # The amount charged is recorded either way (the per-run fee
-                    # alone on an unpriced model); an unknown price is flagged.
+                    # The model cost is recorded either way (the per-run fee
+                    # alone on an unpriced model). A price the evaluator reports
+                    # as unknown is flagged: old plans pay nothing for that run.
+                    # An evaluator that reports no cost at all is not flagged.
                     event_props["raw_cost_usd"] = str(actual_cost)
-                    if raw_llm_cost is None and _pricing_source == "unknown":
+                    if (
+                        raw_llm_cost is None
+                        and eval_cost.get("pricing_source") == "unknown"
+                    ):
                         event_props["pricing_source"] = "unknown"
                     emit(
                         UsageEvent(
                             org_id=emit_org_id,
                             event_type=eval_event_type,
-                            amount=credits,
+                            amount=1,
                             properties=event_props,
                         )
                     )
@@ -1957,6 +2020,12 @@ class EvaluationRunner:
                         CellStatus.PASS.value,
                     )
             formatter = getattr(eval_instance, "format_result", None)
+            # A decision model scores its answer with the map of its own settings.
+            self._evaluator_scores = (
+                getattr(eval_instance, "_choice_scores", None)
+                if callable(formatter)
+                else None
+            )
             value = (
                 formatter(response, self.eval_template)
                 if callable(formatter)
@@ -2392,6 +2461,24 @@ class EvaluationRunner:
         finally:
             _http_result_cells.reset(token)
 
+    def _record_http_evaluation(self, row, response, value, status):
+        """Record a stored score cell in its endpoint run, under the HTTP fence."""
+        context = (getattr(self, "source_configs", None) or {}).get("http_context")
+        if context is None:
+            return
+        from model_hub.services.http_run_recording import (
+            canonical_http_write,
+            record_http_evaluation,
+        )
+
+        with canonical_http_write(
+            context["experiment_id"],
+            context["admission_id"],
+            source_id=context["source_id"],
+            operation="evaluation",
+        ):
+            record_http_evaluation(self, row, response, value, status)
+
     @fence_http_evaluation_write
     def _create_cell(self, dataset, column, row, response, value, status):
         """Create or update cell with evaluation results"""
@@ -2414,6 +2501,12 @@ class EvaluationRunner:
         from model_hub.services.experiment_utils import is_user_eval_stopped
 
         if is_user_eval_stopped(self.user_eval_metric_id):
+            self._record_http_evaluation(
+                row,
+                {"reason": "User stopped evaluation"},
+                None,
+                CellStatus.ERROR.value,
+            )
             return
 
         cell_data = {
@@ -2498,6 +2591,7 @@ class EvaluationRunner:
                 },
             )
             self._commit_http_result_cells(dataset, row, response, status)
+            self._record_http_evaluation(row, response, value, status)
             from model_hub.services.native_eval_score_sync import (
                 sync_native_eval_score_ref,
             )
@@ -2902,29 +2996,48 @@ class EvaluationRunner:
         return value
 
     def _effective_choice_config(self):
-        """Select the live/saved definition, then overlay binding scores once."""
+        """The live/saved definition's choices, with its own scores."""
         from evaluations.engine.instance import choice_score_override
 
         self._get_effective_eval_config()
         choices = version_choice_config(
             self.eval_template, self._saved_choice_version()
         )
+        own_map = getattr(self, "_evaluator_scores", None)
+        if isinstance(own_map, dict) and own_map:
+            # The recorded score is the one in the result cell.
+            choices["choice_scores"] = own_map
+            return choices
         runtime_config = getattr(self, "_runtime_config", None)
         user_eval_metric = getattr(self, "user_eval_metric", None)
         if runtime_config is None and user_eval_metric is not None:
             runtime_config = user_eval_metric.config
-        override = choice_score_override(runtime_config)
-        if override is not None:
-            choices["choice_scores"] = override
-        elif not choices["choice_scores"]:
+        if not choices["choice_scores"]:
             tpl_scores = getattr(self.eval_template, "choice_scores", None)
             choices["choice_scores"] = (
                 tpl_scores if isinstance(tpl_scores, dict) and tpl_scores else None
             )
+        override = choice_score_override(runtime_config)
+        if override is not None:
+            # The web app saves the whole map with every binding, so it can be
+            # older than the evaluator, and nothing tells an old copy from an
+            # edit: the scores of the evaluator, or of the version that runs,
+            # count. Only a choice it has without a score takes the binding's.
+            scores = choices["choice_scores"] or {}
+            labels = {*scores}
+            labels.update(c for c in choices["choices"] or [] if isinstance(c, str))
+            choices["choice_scores"] = {
+                **scores,
+                **{
+                    k: v
+                    for k, v in override.items()
+                    if k not in scores and (not labels or k in labels)
+                },
+            } or None
         return choices
 
     def _effective_choice_scores(self):
-        """The selected-base-plus-overlay map used by every dataset consumer."""
+        """The {label: score} map used by every dataset consumer."""
         return self._effective_choice_config()["choice_scores"]
 
     def format_output(
@@ -4032,13 +4145,27 @@ class EvaluationRunner:
             "status": CellStatus.RUNNING.value,
         }
 
-        bulk_update_or_create_cells(
-            rows.values_list("id", flat=True),
-            column.id,
-            dataset.id,
-            cell_data,
-            preserve_existing_value=True,
-        )
+        http_context = (getattr(self, "source_configs", None) or {}).get("http_context")
+        with http_evaluation_write(http_context):
+            if http_context is not None and row_ids:
+                from model_hub.services.http_run_recording import (
+                    recorded_http_evaluation_rows,
+                )
+
+                # A repeated delivery skips recorded rows: reset, their cells
+                # would stay Running.
+                rows = rows.exclude(
+                    id__in=recorded_http_evaluation_rows(
+                        http_context, self.user_eval_metric_id, row_ids
+                    )
+                )
+            bulk_update_or_create_cells(
+                rows.values_list("id", flat=True),
+                column.id,
+                dataset.id,
+                cell_data,
+                preserve_existing_value=True,
+            )
         mappings = self.user_eval_metric.config.get("mapping")
 
         # Rows the usage limiter declined; the row threads add to it.
@@ -4169,6 +4296,10 @@ class EvaluationRunner:
                                     reason_text,
                                     CellStatus.ERROR.value,
                                 )
+                        with http_evaluation_write(http_context):
+                            self._record_http_evaluation(
+                                row, error_value, None, CellStatus.ERROR.value
+                            )
                     except Exception as cell_error:
                         logger.error(f"Failed to update cell to ERROR: {cell_error}")
 
@@ -4747,6 +4878,9 @@ class NativeEvaluationRunner(EvaluationRunner):
     """
 
     _native_preview = False
+    # The ``evaluator_version_id`` this run's scores carry: a saved version's id
+    # or the fingerprint of the evaluator's own definition.
+    _native_version_id = ""
 
     def __init__(
         self,
@@ -4765,6 +4899,10 @@ class NativeEvaluationRunner(EvaluationRunner):
         from model_hub.services.native_run_binding import (
             native_evaluator_pins,
             native_workspace,
+        )
+        from model_hub.services.recorded_evaluators import (
+            pins_definition,
+            recorded_definition,
         )
 
         self._native_http_eval = (
@@ -4824,8 +4962,13 @@ class NativeEvaluationRunner(EvaluationRunner):
             workspace=scope,
             check_definition=run.completed_at is None,
         )
-        version = EvalTemplateVersion.no_workspace_objects.get(
-            pk=pin["evaluator_version_id"], deleted=False
+        # A pin on the evaluator's own definition (a built-in one) has no row.
+        version = (
+            recorded_definition(metric.template, pin)
+            if pins_definition(pin)
+            else EvalTemplateVersion.no_workspace_objects.get(
+                pk=pin["evaluator_version_id"], deleted=False
+            )
         )
         # Admission records the template default when the metric pins nothing
         # (or its pin was deleted). Only the metric's own live pin runs as a
@@ -4901,6 +5044,11 @@ class NativeEvaluationRunner(EvaluationRunner):
     ):
         from copy import copy, deepcopy
 
+        from model_hub.services.recorded_evaluators import is_definition
+
+        self._native_version_id = str(version.id)
+        # Usage records name saved versions only, as on the classic path.
+        saved_version = None if is_definition(version) else version
         super().__init__(
             metric.id,
             experiment_dataset=experiment_dataset,
@@ -4910,8 +5058,14 @@ class NativeEvaluationRunner(EvaluationRunner):
             source_id=str(metric.template_id),
             source_configs={
                 **(source_configs or {}),
-                "version_id": str(version.id),
-                "version_number": version.version_number,
+                **(
+                    {
+                        "version_id": str(version.id),
+                        "version_number": version.version_number,
+                    }
+                    if saved_version is not None
+                    else {}
+                ),
             },
             organization_id=dataset.organization_id,
             workspace_id=scope.pk if scope else None,
@@ -4920,7 +5074,7 @@ class NativeEvaluationRunner(EvaluationRunner):
         self.user_eval_metric = copy(metric)
         self.user_eval_metric.config = deepcopy(metric.config or {})
         self.dataset = dataset
-        self._resolved_version = version
+        self._resolved_version = saved_version
         self.eval_template = copy(metric.template)
         self.eval_template.config = deepcopy(metric.template.config or {})
         if self._native_live_pin:
@@ -5315,7 +5469,7 @@ class NativeEvaluationRunner(EvaluationRunner):
 
         pair = {
             "metric_id": str(self.user_eval_metric_id),
-            "evaluator_version_id": str(getattr(self._resolved_version, "id", "")),
+            "evaluator_version_id": self._native_version_id,
         }
         outcome = {
             **pair,
@@ -5400,7 +5554,7 @@ class NativeEvaluationRunner(EvaluationRunner):
 
         pair = {
             "metric_id": str(self.user_eval_metric_id),
-            "evaluator_version_id": str(getattr(self._resolved_version, "id", "")),
+            "evaluator_version_id": self._native_version_id,
         }
         if not self._native_preview and is_experiment_cancelled(
             uuid.UUID(self.source_configs["experiment_id"])
@@ -5883,8 +6037,12 @@ class DatasetEvalStatsView(APIView):
             )
         ]
 
-    @swagger_auto_schema(
-        responses={200: DatasetEvalStatsResponseSerializer, **MODEL_HUB_ERROR_RESPONSES}
+    @validated_request(
+        query_serializer=DatasetSummaryQuerySerializer,
+        responses={
+            200: DatasetEvalStatsResponseSerializer,
+            **MODEL_HUB_ERROR_RESPONSES,
+        },
     )
     def get(self, request, dataset_id):
         try:
@@ -5894,6 +6052,10 @@ class DatasetEvalStatsView(APIView):
             dataset = _request_dataset_queryset(request).filter(id=dataset_id).first()
             if dataset is None:
                 return self._gm.not_found(get_error_message("DATASET_NOT_FOUND"))
+
+            # None covers every live row; a list (possibly empty) is the
+            # union of the selected splits' live rows.
+            row_ids = resolve_summary_row_ids(dataset, request.validated_query_data)
 
             # Get all evaluation columns for this dataset
             organization_id = dataset.organization_id
@@ -5943,6 +6105,7 @@ class DatasetEvalStatsView(APIView):
                             template,
                             str(dataset.id),
                             user_eval_metric_ids,
+                            row_ids=row_ids,
                             organization_id=organization_id,
                         ),
                         templates,
@@ -5958,6 +6121,10 @@ class DatasetEvalStatsView(APIView):
 
             return self._gm.success_response(final_data)
 
+        except APIException as e:
+            # Scope refusals: an unknown split or version, or a saved version
+            # whose historical results are not kept.
+            return self._gm.custom_error_response(e.status_code, str(e.detail))
         except (ValidationError, ValueError) as e:
             return self._gm.bad_request(str(e))
         except Exception as e:

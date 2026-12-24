@@ -77,9 +77,6 @@ import {
 } from "./hooks/useAccountPools";
 import { canManagePoolAccount, refreshModelsToast } from "./refreshModelsToast";
 
-// Backend routes GET /agentcc/account-pools/models and POST /agentcc/account-pools/models/refresh
-// are not yet installed on dev (the GET path falls into account-pools/<account_id> -> 405).
-
 // Django forwards strategy and fallback_to_byok via PUT /-/account-pools/policy,
 // whereas the gateway routes only GET/POST on dev (405 Method Not Allowed).
 // Codex workspace sharing (allow_shared_codex_subscriptions) is persisted by Django and stays enabled.
@@ -483,6 +480,9 @@ export default function AccountPoolsPanel({
   });
   const [clientDialogOpen, setClientDialogOpen] = useState(false);
   const [busyIds, setBusyIds] = useState(() => new Set());
+  // Accounts whose last Refresh failed: their row offers Reconnect while the
+  // token is expired.
+  const [refreshFailedIds, setRefreshFailedIds] = useState(() => new Set());
   const [removeTarget, setRemoveTarget] = useState(null);
   const [limitsFor, setLimitsFor] = useState(null);
   const [limits, setLimits] = useState({
@@ -518,8 +518,10 @@ export default function AccountPoolsPanel({
     authContext?.user?.id != null ? String(authContext.user.id) : "";
   const { policy: sharingPolicy, setCodexSharing } = useAccountPoolPolicy();
   const poolsQuery = useAccountPools();
+  // silent: a gateway refusal of the model list must not sign the user out.
   const modelsQuery = useAccountPoolModels({
     enabled: POOL_MODELS_ROUTES_AVAILABLE,
+    silent: true,
   });
   const updateAccount = useUpdatePoolAccount();
   const deleteAccount = useDeletePoolAccount();
@@ -669,7 +671,19 @@ export default function AccountPoolsPanel({
   const handleRefreshOAuth = (account) =>
     run(
       account.id,
-      () => refreshOAuth.mutateAsync(account.id),
+      async () => {
+        try {
+          await refreshOAuth.mutateAsync(account.id);
+          setRefreshFailedIds((prev) => {
+            const next = new Set(prev);
+            next.delete(account.id);
+            return next;
+          });
+        } catch (err) {
+          setRefreshFailedIds((prev) => new Set(prev).add(account.id));
+          throw err;
+        }
+      },
       `Refreshed OAuth token for ${account.label || account.provider}`,
     );
 
@@ -1108,6 +1122,7 @@ export default function AccountPoolsPanel({
                         mobile
                         account={account}
                         busy={isBusy(account.id)}
+                        refreshFailed={refreshFailedIds.has(account.id)}
                         canMutate={canMutateAccount(account)}
                         canToggleScope={canEdit}
                         onToggleScope={handleToggleScope}
@@ -1138,6 +1153,7 @@ export default function AccountPoolsPanel({
                             key={account.id}
                             account={account}
                             busy={isBusy(account.id)}
+                            refreshFailed={refreshFailedIds.has(account.id)}
                             canMutate={canMutateAccount(account)}
                             canToggleScope={canEdit}
                             onToggleScope={handleToggleScope}

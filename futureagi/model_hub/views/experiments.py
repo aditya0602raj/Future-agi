@@ -132,7 +132,9 @@ from model_hub.services.experiment_list_filter import (
 )
 from model_hub.services.experiment_submit import (
     Submission,
+    ensure_one_trial,
     matching_submission,
+    records_runs,
     stage_submission,
     submit_transaction,
 )
@@ -260,9 +262,14 @@ def _choice_score_override(config):
 
 
 def _validate_voice_prompt_references(entries, organization, workspace):
+    from model_hub.services import voice_experiment_source
+
     for entry in entries or []:
         http = entry.get("http") or {}
         if http.get("protocol") == "voice":
+            # The app greys Voice agent for the same reason (experiment_run_sources).
+            if not voice_experiment_source.calls_are_placed():
+                raise ValueError(voice_experiment_source.CALLS_NOT_PLACED)
             voice_references_for(
                 organization,
                 workspace,
@@ -338,6 +345,58 @@ def _presnapshot_refusal(experiments, requested_ids=None):
     if inline_experiment_type(first) != "llm":
         return PRESNAPSHOT_NOT_DUPLICABLE
     return PRESNAPSHOT_RERUN_REFUSAL
+
+
+def _start_saved_experiment(experiment, **selectors):
+    """Start the run of a saved experiment that has no staged admission.
+
+    Returns the workflow id, or None when it did not start: the experiment is
+    saved by now, keeps its status, and can be run again.
+    """
+    from tfc.temporal.experiments import start_experiment_v2_workflow
+
+    try:
+        started_id = start_experiment_v2_workflow(
+            experiment_id=str(experiment.id), **selectors
+        )
+    except Exception as wf_err:  # noqa: BLE001 - nothing is left to undo
+        logger.warning(
+            "Failed to start V2 Temporal workflow for experiment",
+            experiment_id=str(experiment.id),
+            error=str(wf_err),
+        )
+        return None
+    return started_id if isinstance(started_id, str) and started_id else None
+
+
+@contextlib.contextmanager
+def results_kept_unless_started(experiment):
+    """Empty result cells and start their rerun as one unit.
+
+    A start that fails gives the cells their results back. The experiment's
+    status is saved before, on its own: the worker can be faster than the commit,
+    and it sends nothing for an experiment that it still reads as stopped.
+    """
+    status_before = experiment.status
+    experiment.status = StatusType.RUNNING.value
+    experiment.save(update_fields=["status"])
+    try:
+        with transaction.atomic():
+            yield
+    except Exception:
+        ExperimentsTable.objects.filter(
+            id=experiment.id, status=StatusType.RUNNING.value
+        ).update(status=status_before)
+        raise
+
+
+def _start_cells_rerun(experiment, **selectors):
+    """Start a rerun that writes the result cells and no recorded run."""
+    from model_hub.services.experiment_submit import mark_results_in_cells
+    from tfc.temporal.experiments import start_rerun_cells_v2_workflow
+
+    mark_results_in_cells(experiment.pk)
+    return start_rerun_cells_v2_workflow(experiment_id=str(experiment.id), **selectors)
 
 
 def _copied_prompt(request, organization, entry):
@@ -1733,6 +1792,7 @@ class DatasetExperimentsView(APIView):
                 getattr(req_org, "id", None),
                 getattr(request, "workspace", None),
                 has_global_workspace_access=has_global_access,
+                include_unassigned=True,
             )
 
             # Bulk-load error/total cell counts once for errored eval columns so
@@ -4145,8 +4205,27 @@ class RunAdditionalEvaluationsView(APIView):
                     "A run of this experiment is going. "
                     "Run these evaluations when it finishes."
                 )
+            recorded_run = records_runs(experiment)
+            if recorded_run:
+                refused = _recorded_scoring_refusal(request, experiment)
+                if refused is not None:
+                    return refused
 
             metrics.update(source_id=str(experiment.id))
+            if recorded_run:
+                # The page of such an experiment shows recorded runs: score as
+                # Run evaluations does, which records the scores as a run. That
+                # empties the cells once it is accepted: refused, the earlier
+                # scores stay.
+                experiment.user_eval_template_ids.add(*metric_instances)
+                _build_and_save_v2_column_order(experiment, experiment.snapshot_dataset)
+                refused = _score_in_recorded_run(request, experiment, eval_template_ids)
+                if refused is not None:
+                    return refused
+                return self._gm.success_response(
+                    {"message": "Additional evaluations added successfully"}
+                )
+
             experiment_runner = ExperimentRunner(experiment_id=experiment.id)
             experiment_runner.load_experiment()
             logger.info("SENDING FOR EMPTY")
@@ -4190,6 +4269,84 @@ class RunAdditionalEvaluationsView(APIView):
             return self._gm.bad_request(
                 get_error_message("FAILED_TO_ADD_ADDITIONAL_EVAL")
             )
+
+
+def _add_evaluation_columns(experiment, metric):
+    """Create the result (and reason) columns of an added evaluation.
+
+    As the dataset grid does, the original results view shows them at once
+    instead of waiting for a rerun to rebuild the column order.
+    """
+    runner = ExperimentRunner(experiment_id=experiment.id)
+    runner.load_experiment()
+    runner.empty_or_create_evals_column(eval_template_ids=[str(metric.id)])
+    experiment.user_eval_template_ids.filter(id=metric.id).update(
+        status=StatusType.EXPERIMENT_EVALUATION.value
+    )
+    if experiment.snapshot_dataset_id:
+        _build_and_save_v2_column_order(experiment, experiment.snapshot_dataset)
+
+
+def _recorded_scoring_refusal(request, experiment):
+    """Every refusal of a recorded scoring that is known before anything is saved."""
+    from model_hub.services.experiment_submit import run_is_going
+
+    # A going run scores with the evaluations as they were when it started.
+    if run_is_going(experiment):
+        return GeneralMethods().bad_request(EXPERIMENT_STILL_RUNNING)
+    workspace = request_workspace(request)
+    if workspace is None or not request.user.can_write_to_workspace(workspace):
+        return GeneralMethods().forbidden_response(
+            "Workspace write permission is required."
+        )
+    return None
+
+
+def _score_in_recorded_run(request, experiment, metric_ids):
+    """Score evaluations saved on an experiment that records its runs.
+
+    The same request as Run evaluations. Returns None, or its refusal: then
+    nothing is left waiting, or the evaluation sweeper would score it, and charge
+    for it, after the person was told that it did not run.
+    """
+    metrics = UserEvalMetric.objects.filter(id__in=metric_ids)
+    # What an evaluation that has run before goes back to when it is refused.
+    settled = dict(
+        metrics.filter(
+            status__in=[
+                StatusType.COMPLETED.value,
+                StatusType.PARTIAL_COMPLETED.value,
+                StatusType.FAILED.value,
+                StatusType.ERROR.value,
+                StatusType.CANCELLED.value,
+            ]
+        ).values_list("id", "status")
+    )
+    metrics.update(status=StatusType.RUNNING.value)
+    request._full_data = {"user_eval_metric_ids": metric_ids, "failed_only": False}
+    response = ExperimentRerunCellsV2View().post(request, experiment_id=experiment.id)
+    if response.status_code < 300:
+        return None
+    if response.status_code != 503:  # 503: the run is saved, a retry starts it.
+        waiting = Q()
+        for metric_id in metric_ids:
+            waiting |= Q(source_id=metric_id) | Q(
+                source_id__endswith=f"-sourceid-{metric_id}"
+            )
+        columns = Column.objects.filter(
+            waiting, dataset_id=experiment.snapshot_dataset_id, deleted=False
+        )
+        _release_unstarted_eval_rerun(
+            experiment,
+            experiment.status,
+            experiment.snapshot_dataset_id,
+            list(columns.values_list("id", flat=True)),
+            metric_ids,
+        )
+        metrics.update(status=StatusType.INACTIVE.value)
+        for metric_id, status in settled.items():
+            UserEvalMetric.objects.filter(id=metric_id).update(status=status)
+    return response
 
 
 class AddExperimentEvalView(APIView):
@@ -4259,7 +4416,11 @@ class AddExperimentEvalView(APIView):
                     }
             except ValueError as e:
                 return self._gm.bad_request(str(e))
-            if run and http_source_ids(experiment):
+            http_run = run and bool(http_source_ids(experiment))
+            # An experiment with recorded runs shows those: scoring its stored
+            # outputs is recorded as Run evaluations records it.
+            recorded_run = run and (http_run or records_runs(experiment))
+            if recorded_run:
                 from model_hub.services.experiment_submit import (
                     run_is_going,
                     validate_execution_key,
@@ -4337,8 +4498,7 @@ class AddExperimentEvalView(APIView):
             normalized_config = pinned_config(
                 _with_default_reason_column(normalized_config), pin
             )
-            http_run = run and bool(http_source_ids(experiment))
-            if http_run and transaction.get_connection().settings_dict.get(
+            if recorded_run and transaction.get_connection().settings_dict.get(
                 "ATOMIC_REQUESTS"
             ):
                 detail = "Experiment submission requires autocommit."
@@ -4353,7 +4513,7 @@ class AddExperimentEvalView(APIView):
                     status=503,
                 )
             with transaction.atomic():
-                if http_run:
+                if recorded_run:
                     _scoped_dataset_queryset(request, organization).select_for_update(
                         of=("self",)
                     ).get(pk=experiment.dataset_id)
@@ -4423,33 +4583,47 @@ class AddExperimentEvalView(APIView):
                 )
 
                 experiment.user_eval_template_ids.add(user_eval_metric)
-                if http_run:
+                if recorded_run:
                     from model_hub.services.experiment_submit import (
                         stage_subset_submission,
                     )
 
+                    if not http_run:
+                        # The original results view shows the new column at once.
+                        # Of an HTTP source the admitted worker alone prepares it.
+                        _add_evaluation_columns(experiment, user_eval_metric)
                     request._full_data = {
                         "user_eval_metric_ids": [str(user_eval_metric.pk)],
                         "failed_only": False,
                     }
-                    staged = stage_subset_submission(
-                        experiment,
-                        request._full_data,
-                        workspace,
-                        request.headers.get("Idempotency-Key"),
-                    )
-                    if staged is None:
+                    try:
+                        staged = stage_subset_submission(
+                            experiment,
+                            request._full_data,
+                            workspace,
+                            request.headers.get("Idempotency-Key"),
+                            actor=request.user,
+                        )
+                    except ValueError as refusal:
+                        # Not scored, so not added either: nothing half done.
+                        transaction.set_rollback(True)
+                        return self._gm.bad_request(str(refusal))
+                    if staged is None and http_run:
                         raise ValueError("Stored HTTP evaluation requires a snapshot")
-            if http_run:
-                # Replay the staged intent; publication happens after commit.
+                    # Its run is staged: the evaluation sweeper, which takes waiting
+                    # evaluations, must not score it a second time.
+                    UserEvalMetric.objects.filter(pk=user_eval_metric.pk).update(
+                        status=StatusType.RUNNING.value
+                    )
+            if recorded_run:
+                # Replay the staged intent; publication happens after commit. Work
+                # that no recorded run can hold starts there on the classic path.
                 response = ExperimentRerunCellsV2View().post(
                     request, experiment_id=experiment.pk
                 )
                 if response.status_code >= 300:
                     return response
-                run = (
-                    False  # The admitted native worker alone prepares evaluator cells.
-                )
+                run = False
             if run:
                 # An experiment from before snapshots has no run of its own:
                 # the evaluation is prepared and left to the evaluation sweeper
@@ -4459,23 +4633,8 @@ class AddExperimentEvalView(APIView):
                 if has_own_run:
                     experiment.status = StatusType.RUNNING.value
                     experiment.save(update_fields=["status"])
-                experiment_runner = ExperimentRunner(experiment_id=experiment.id)
-                experiment_runner.load_experiment()
-                experiment_runner.empty_or_create_evals_column(
-                    eval_template_ids=[str(user_eval_metric.id)]
-                )
-                experiment.user_eval_template_ids.all().filter(
-                    id__in=[str(user_eval_metric.id)]
-                ).update(status=StatusType.EXPERIMENT_EVALUATION.value)
-
-                # Mirror dataset parity: make the newly-created per-EDT
-                # eval (+ reason) columns visible in the grid immediately
-                # instead of waiting for a rerun to rebuild column_order.
+                _add_evaluation_columns(experiment, user_eval_metric)
                 if has_own_run:
-                    _build_and_save_v2_column_order(
-                        experiment, experiment.snapshot_dataset
-                    )
-
                     # Start V2 Temporal workflow to actually execute the eval
                     try:
                         from tfc.temporal.experiments import (
@@ -5171,7 +5330,10 @@ class ExperimentsTableV2View(APIView):
                     pk=data["carry_over_from_experiment_id"], deleted=False
                 )
 
-            from model_hub.services.experiment_run_scope import prepare_run_scope
+            from model_hub.services.experiment_run_scope import (
+                fits_native_snapshot,
+                prepare_run_scope,
+            )
 
             # shared-edit(F05): Resolve rows only after dataset admission.
             run_scope = prepare_run_scope(
@@ -5207,12 +5369,13 @@ class ExperimentsTableV2View(APIView):
                     return self._gm.not_found("Dataset version not found")
 
             # shared-edit(F01): Serialize same-dataset creates and exact retries.
+            # A preview keeps nothing, and its locks would stop everyone else's
+            # work on the dataset until its count is done: it takes none.
+            scoped = _scoped_dataset_queryset(request, organization)
+            if not preview:
+                scoped = scoped.select_for_update(of=("self",))
             try:
-                dataset = (
-                    _scoped_dataset_queryset(request, organization)
-                    .select_for_update(of=("self",))
-                    .get(id=dataset.id)
-                )
+                dataset = scoped.get(id=dataset.id)
             except Dataset.DoesNotExist:
                 return self._gm.not_found("Dataset not found")
             existing = (
@@ -5377,6 +5540,29 @@ class ExperimentsTableV2View(APIView):
             if native_graph is not None:
                 native_graph.validate_nodes(request, validated_agent_versions.values())
 
+            # More rows than a native snapshot holds run on the classic path. HTTP
+            # and harness sources cannot, so for them the snapshot still refuses.
+            native_identity = _can_ws_admit and (
+                any(
+                    entry.get("target_type") in ("http", "harness")
+                    for entry in data["prompt_config"]
+                )
+                or fits_native_snapshot(dataset, run_scope)
+            )
+
+            # Refused before the dataset is copied: the form asks for this count at
+            # every change, and a dataset can hold any number of rows.
+            if carry_source is not None:
+                from model_hub.services.experiment_carry_over import refusal
+
+                refused = refusal(
+                    carry_source,
+                    recorded=native_identity or dataset_version is not None,
+                    dataset_version_id=dataset_version and dataset_version.pk,
+                )
+                if refused:
+                    return self._gm.bad_request(refused)
+
             # Keep experiment and snapshot creation atomic if selected rows changed.
             with transaction.atomic():
                 experiment = ExperimentsTable.objects.create(
@@ -5395,6 +5581,7 @@ class ExperimentsTableV2View(APIView):
                             "error_policy",
                             "limits",
                             "trials",
+                            "trial_reducer",
                             "max_concurrency",
                         )
                         if key in data
@@ -5403,12 +5590,13 @@ class ExperimentsTableV2View(APIView):
                 snapshot_dataset, column_mapping, row_mapping = create_dataset_snapshot(
                     dataset,
                     experiment,
+                    lock_source=not preview,
                     **(
                         dict[str, Any](rows_from_version=dataset_version)
                         if dataset_version is not None
                         else (
                             dict[str, Any](native_identity=True)
-                            if _can_ws_admit
+                            if native_identity
                             else {}
                         )
                     ),
@@ -5615,7 +5803,10 @@ class ExperimentsTableV2View(APIView):
 
                 try:
                     carry_plan = experiment_carry_over.plan(
-                        carry_source, experiment, workspace=workspace
+                        carry_source,
+                        experiment,
+                        workspace=workspace,
+                        lock_source=not preview,
                     )
                 except experiment_carry_over.CarryRefused as refusal:
                     return self._gm.bad_request(str(refusal))
@@ -5631,16 +5822,7 @@ class ExperimentsTableV2View(APIView):
             _staged_native = NativeExperimentSnapshot.objects.filter(
                 experiment=experiment
             ).exists()
-            if _staged_native and eval_metrics_data:
-                from model_hub.models.evals_metric import EvalTemplateVersion
-
-                if any(
-                    not EvalTemplateVersion.no_workspace_objects.filter(
-                        eval_template_id=metric.template_id
-                    ).exists()
-                    for metric in created_metrics
-                ):
-                    _staged_native = False
+            start_unstaged = None
             if _staged_native:
                 submission = stage_submission(
                     experiment,
@@ -5657,28 +5839,29 @@ class ExperimentsTableV2View(APIView):
                     "admission_id"
                 )
             else:
+                ensure_one_trial(experiment)
+                # Refused here, a stored agent target undoes the whole create; the
+                # start itself comes after the save.
+                target_admission.ensure_v2_run_admitted(str(experiment.id))
                 workflow_id = None
-                try:
-                    from tfc.temporal.experiments import start_experiment_v2_workflow
 
-                    started_id = start_experiment_v2_workflow(
-                        experiment_id=str(experiment.id),
+                def start_created(response):
+                    started_id = _start_saved_experiment(
+                        experiment,
                         max_concurrent_rows=data.get("max_concurrency", 10),
                     )
-                    if isinstance(started_id, str) and started_id:
-                        workflow_id = started_id
-                except (
-                    TemporalError,
-                    RuntimeError,
-                    OSError,
-                    TimeoutError,
-                    ValueError,
-                ) as wf_err:
-                    logger.warning(
-                        "Failed to start V2 Temporal workflow for experiment",
-                        experiment_id=str(experiment.id),
-                        error=str(wf_err),
-                    )
+                    if started_id:
+                        response.data["result"].update(
+                            run_id=started_id, workflow_id=started_id
+                        )
+                    else:
+                        response.data["result"]["message"] = (
+                            "Experiment created, but its run did not start. "
+                            f"Run it again. experiment_id={experiment.id}"
+                        )
+
+                start_unstaged = start_created
+
             response = self._gm.success_response(
                 {
                     "id": str(experiment.id),
@@ -5700,10 +5883,8 @@ class ExperimentsTableV2View(APIView):
                 }
             )
             if carry_plan is not None:
-                response.data["carry_over"] = carry_plan.summary()
-            return (
-                Submission(str(experiment.id), response) if _staged_native else response
-            )
+                response.data["result"]["carry_over"] = carry_plan.summary()
+            return Submission(str(experiment.id), response, start=start_unstaged)
 
         except target_admission.AgentTargetNotQualified as error:
             return target_admission.refusal_response(error)
@@ -5850,7 +6031,7 @@ class ExperimentsTableV2View(APIView):
                 new_column = None
                 if data["column_id"] is not None:
                     new_column = Column.no_workspace_objects.filter(
-                        pk=data["column_id"],
+                        pk=_experiment_column_id(experiment, data["column_id"]),
                         dataset_id=experiment.snapshot_dataset_id,
                         deleted=False,
                     ).first()
@@ -6088,13 +6269,14 @@ class ExperimentsTableV2View(APIView):
                     experiment,
                     data.get("prompt_config"),
                     graph_versions=_scoped_graph_versions(request),
+                    user=request.user,
                 )
 
             # --- Update column_id with change detection ---
             column_changed = False
             if "column_id" in data:
-                new_column_id = data["column_id"]
                 old_column_id = experiment.column_id
+                new_column_id = _experiment_column_id(experiment, data["column_id"])
 
                 if new_column_id != old_column_id:
                     # Validate new column against snapshot dataset
@@ -6180,6 +6362,7 @@ class ExperimentsTableV2View(APIView):
             )
 
             _put_staged_native = False
+            start_unstaged = None
             if needs_rerun:
                 if NativeExperimentSnapshot.objects.filter(
                     experiment=experiment
@@ -6189,6 +6372,7 @@ class ExperimentsTableV2View(APIView):
                         data,
                         "update",
                         authorized_workspace=workspace,
+                        actor=request.user,
                         rerun_prompt_config_ids=rerun_prompt_ids,
                         rerun_agent_config_ids=rerun_agent_ids,
                         rerun_eval_template_ids=rerun_eval_ids,
@@ -6215,30 +6399,22 @@ class ExperimentsTableV2View(APIView):
                     )
                     if eval_only and run_is_going(experiment):
                         raise ValueError(EXPERIMENT_STILL_RUNNING)
-                    try:
-                        from tfc.temporal.experiments import (
-                            start_experiment_v2_workflow,
-                        )
+                    selectors = {
+                        "rerun_prompt_config_ids": rerun_prompt_ids,
+                        "rerun_agent_config_ids": rerun_agent_ids,
+                        "rerun_eval_template_ids": rerun_eval_ids,
+                        "column_changed": column_changed,
+                    }
+                    # Refused here, a stored agent target undoes the edit; the
+                    # start itself comes after the save.
+                    target_admission.ensure_v2_run_admitted(
+                        str(experiment.id), **selectors
+                    )
 
-                        start_experiment_v2_workflow(
-                            experiment_id=str(experiment.id),
-                            rerun_prompt_config_ids=rerun_prompt_ids,
-                            rerun_agent_config_ids=rerun_agent_ids,
-                            rerun_eval_template_ids=rerun_eval_ids,
-                            column_changed=column_changed,
-                        )
-                    except (
-                        TemporalError,
-                        RuntimeError,
-                        OSError,
-                        TimeoutError,
-                        ValueError,
-                    ) as wf_err:
-                        logger.warning(
-                            "Failed to start V2 workflow after update",
-                            experiment_id=str(experiment.id),
-                            error=str(wf_err),
-                        )
+                    def start_edited(_response):
+                        _start_saved_experiment(experiment, **selectors)
+
+                    start_unstaged = start_edited
             elif experiment.snapshot_dataset_id and (
                 settings_changed
                 or configuration_membership(experiment) != previous_membership
@@ -6259,8 +6435,8 @@ class ExperimentsTableV2View(APIView):
             )
             response = self._gm.success_response(exp_serializer.data)
             return (
-                Submission(str(experiment.id), response)
-                if _put_staged_native
+                Submission(str(experiment.id), response, start=start_unstaged)
+                if _put_staged_native or start_unstaged is not None
                 else response
             )
 
@@ -6293,265 +6469,14 @@ class ExperimentsTableV2CarryOverPreviewView(ExperimentsTableV2View):
         reject_unknown_fields=True,
     )
     def post(self, request):
-        from model_hub.models.dataset_versions import DatasetVersion
-        from model_hub.services import experiment_carry_over
-        from model_hub.services.experiment_recording import source_available
-        from model_hub.services.experiment_run_writes import RunWriteError
-        from model_hub.utils.workspace_scope import (
-            request_organization,
-            request_workspace,
-            scoped_dataset_queryset,
-        )
-
-        data = request.validated_data
-        organization = request_organization(request)
-        if organization is None:
-            return self._gm.not_found("Dataset not found")
-        workspace = request_workspace(request)
-
-        dataset = scoped_dataset_queryset(request).filter(id=data["dataset_id"]).first()
-        if dataset is None:
-            return self._gm.not_found("Dataset not found")
-
-        if not source_available(
-            request, dataset, data["carry_over_from_experiment_id"]
-        ):
-            return self._gm.not_found("Source experiment not found")
-        carry_source = ExperimentsTable.no_workspace_objects.filter(
-            pk=data["carry_over_from_experiment_id"],
-            dataset=dataset,
-            deleted=False,
-        ).first()
-        if carry_source is None:
-            return self._gm.not_found("Source experiment not found")
-
-        column = None
-        if data.get("column_id"):
-            column = Column.objects.filter(
-                id=data["column_id"],
-                dataset=dataset,
-                deleted=False,
-            ).first()
-            if column is None:
-                return self._gm.not_found("Column not found in dataset")
-
-        dataset_version = None
-        if data.get("dataset_version_id") is not None:
-            dataset_version = DatasetVersion.no_workspace_objects.filter(
-                id=data["dataset_version_id"],
-                dataset=dataset,
-                organization_id=dataset.organization_id,
-                workspace_id=dataset.workspace_id,
-                deleted=False,
-            ).first()
-            if dataset_version is None:
-                return self._gm.not_found("Dataset version not found")
-
-        experiment_type = data.get("experiment_type", "llm")
-        validated_prompt_versions = {}
-        validated_agent_versions = {}
-        try:
-            if experiment_type == "llm":
-                for entry in data["prompt_config"]:
-                    is_agent = bool(entry.get("agent_id")) and bool(
-                        entry.get("agent_version")
-                    )
-                    if is_agent:
-                        gv = resolve_agent_version(
-                            dataset.id,
-                            entry["agent_id"],
-                            entry["agent_version"],
-                            workspace=workspace,
-                        )
-                        validated_agent_versions[entry["agent_version"]] = gv
-                    else:
-                        try:
-                            prompt_version = _scoped_prompt_version_queryset(
-                                organization,
-                                request=request,
-                            ).get(id=entry["prompt_version"])
-                        except PromptVersion.DoesNotExist:
-                            return self._gm.bad_request(
-                                f"PromptVersion {entry['prompt_version']} not found."
-                            )
-                        if str(prompt_version.original_template_id) != str(
-                            entry["prompt_id"]
-                        ):
-                            return self._gm.bad_request(
-                                "Selected prompt version does not belong to the selected prompt."
-                            )
-                        if prompt_version.is_draft:
-                            return self._gm.bad_request(
-                                f"Prompt '{prompt_version.original_template.name} {prompt_version.template_version}' is in draft state and cannot be used in experiments."
-                            )
-                        validated_prompt_versions[entry["prompt_version"]] = (
-                            prompt_version
-                        )
-
+        # The create itself, thrown away: its count is what a create would carry.
+        # A preview has no name of its own, so it never meets a saved experiment.
+        request.validated_data["name"] = f"carry-over-preview-{uuid.uuid4().hex}"
+        with transaction.atomic():
             try:
-                _check_eval_entries_before_write(
-                    data.get("user_eval_metrics", []),
-                    organization,
-                    request=request,
-                )
-            except _EvalTemplateOutOfScope:
-                return self._gm.not_found("Eval template not found")
-
-            preview_name = data.get("name") or f"carry-over-preview-{uuid.uuid4().hex}"
-            run_policy = {
-                key: data[key]
-                for key in ("error_policy", "trials", "max_concurrency")
-                if key in data
-            }
-
-            with transaction.atomic():
-                try:
-                    experiment = ExperimentsTable.objects.create(
-                        name=preview_name,
-                        dataset=dataset,
-                        column=column,
-                        experiment_type=experiment_type,
-                        prompt_config=[],
-                        user=request.user,
-                        run_policy=run_policy,
-                    )
-                    snapshot_dataset, column_mapping, _ = create_dataset_snapshot(
-                        dataset,
-                        experiment,
-                        native_identity=True,
-                        **(
-                            {"rows_from_version": dataset_version}
-                            if dataset_version is not None
-                            else {}
-                        ),
-                    )
-                    if column and column.id in column_mapping:
-                        experiment.column = column_mapping[column.id]
-                        experiment.save(update_fields=["column"])
-
-                    order = 0
-                    for entry in data["prompt_config"]:
-                        is_agent = bool(entry.get("agent_id")) and bool(
-                            entry.get("agent_version")
-                        )
-                        if is_agent:
-                            agent_gv = validated_agent_versions.get(
-                                entry["agent_version"]
-                            )
-                            if not agent_gv:
-                                agent_gv = resolve_agent_version(
-                                    dataset.id,
-                                    entry["agent_id"],
-                                    entry["agent_version"],
-                                    workspace=workspace,
-                                )
-                            agent_name = (
-                                entry.get("name")
-                                or f"{agent_gv.graph.name} v{agent_gv.version_number}"
-                            )
-                            edt = ExperimentDatasetTable.objects.create(
-                                name=agent_name,
-                                experiment=experiment,
-                                status=StatusType.NOT_STARTED.value,
-                            )
-                            ExperimentAgentConfig.objects.create(
-                                experiment_dataset=edt,
-                                graph_id=agent_gv.graph_id,
-                                graph_version_id=agent_gv.id,
-                                name=agent_name,
-                                order=order,
-                            )
-                            order += 1
-                        else:
-                            model_spec = entry.get("model")
-                            model_params = entry.get("model_params", {})
-                            configuration = entry.get("configuration", {})
-                            output_format = entry.get("output_format", "string")
-                            messages = entry.get("messages")
-                            if messages and column_mapping:
-                                from model_hub.views.utils.utils import update_column_id
-
-                                col_id_str_mapping = {
-                                    str(old_id): str(new_col.id)
-                                    for old_id, new_col in column_mapping.items()
-                                }
-                                messages = [
-                                    update_column_id(dict(msg), col_id_str_mapping)
-                                    for msg in messages
-                                ]
-                            voice_input_column_id = entry.get("voice_input_column_id")
-                            prompt_entry_name = entry.get("name", "")
-                            prompt_template = None
-                            prompt_version = None
-                            if experiment_type == "llm":
-                                prompt_version = validated_prompt_versions[
-                                    entry["prompt_version"]
-                                ]
-                                prompt_template = prompt_version.original_template
-                            voice_input_column = None
-                            if voice_input_column_id:
-                                voice_input_column = (
-                                    column_mapping.get(voice_input_column_id)
-                                    or Column.objects.filter(
-                                        id=voice_input_column_id,
-                                        dataset=snapshot_dataset,
-                                        deleted=False,
-                                    ).first()
-                                )
-                            model_name, model_display_name, model_config = (
-                                parse_model_spec(model_spec)
-                            )
-                            edt_name = (
-                                f"{prompt_entry_name}-{model_name}"
-                                if prompt_entry_name
-                                else model_name
-                            )
-                            edt = ExperimentDatasetTable.objects.create(
-                                name=edt_name,
-                                experiment=experiment,
-                                status=StatusType.NOT_STARTED.value,
-                            )
-                            ExperimentPromptConfig.objects.create(
-                                experiment_dataset=edt,
-                                prompt_template=prompt_template,
-                                prompt_version=prompt_version,
-                                name=edt_name,
-                                model=model_name,
-                                model_display_name=model_display_name,
-                                model_config=model_config,
-                                model_params=model_params,
-                                configuration=configuration,
-                                output_format=output_format,
-                                order=order,
-                                messages=messages,
-                                voice_input_column=voice_input_column,
-                            )
-                            order += 1
-
-                    eval_metrics_data = data.get("user_eval_metrics", [])
-                    if eval_metrics_data:
-                        created_metrics = _create_eval_metrics_inline(
-                            eval_entries=eval_metrics_data,
-                            experiment=experiment,
-                            snapshot_dataset=snapshot_dataset,
-                            organization=organization,
-                            user=request.user,
-                            column_mapping=column_mapping,
-                            workspace=workspace,
-                        )
-                        experiment.user_eval_template_ids.set(created_metrics)
-
-                    carry_plan = experiment_carry_over.plan(
-                        carry_source, experiment, workspace=workspace
-                    )
-                    summary = carry_plan.summary()
-                finally:
-                    # Everything written above is thrown away with this request.
-                    transaction.set_rollback(True)
-
-            return self._gm.success_response({"carry_over": summary})
-        except (experiment_carry_over.CarryRefused, RunWriteError, ValueError) as exc:
-            return self._gm.bad_request(str(exc))
+                return self._create_experiment(request, preview=True)
+            finally:
+                transaction.set_rollback(True)
 
 
 class ExperimentsTableV2DetailView(ExperimentsTableV2View):
@@ -6584,6 +6509,20 @@ def _build_column_mapping_from_snapshot(snapshot_dataset):
             except (ValueError, AttributeError):
                 pass
     return column_mapping
+
+
+def _experiment_column_id(experiment, column_id):
+    """The experiment's own copy of a dataset column that an edit names.
+
+    The edit form lists the dataset's columns; the experiment stores and reads the
+    copy it made of them. An id of the copy, or the stored one, stays as it is.
+    """
+    if column_id is None or column_id == experiment.column_id:
+        return column_id
+    copied = _build_column_mapping_from_snapshot(experiment.snapshot_dataset).get(
+        column_id
+    )
+    return copied.id if copied is not None else column_id
 
 
 def _build_and_save_v2_column_order(experiment, snapshot_dataset):
@@ -8412,7 +8351,11 @@ class ExperimentRerunV2View(APIView):
                     )
                 target_admission.experiments_admitted(experiment_ids, request=request)
                 admissions = stage_rerun_batch(
-                    experiments, data, workspace, execution_key=execution_key
+                    experiments,
+                    data,
+                    workspace,
+                    execution_key=execution_key,
+                    actor=request.user,
                 )
                 from model_hub.services.experiment_submit import state_of
 
@@ -8886,10 +8829,11 @@ class ExperimentRerunCellsV2View(APIView):
 
                     all_col_ids = output_col_ids + dep_eval_col_ids
 
+                    eval_metric_ids = [
+                        str(m.id) for m in experiment.user_eval_template_ids.all()
+                    ]
+
                     # Reset columns and cells
-                    Column.objects.filter(id__in=all_col_ids).update(
-                        status=StatusType.RUNNING.value
-                    )
                     cell_filter = Q(
                         column_id__in=all_col_ids,
                         dataset_id=snapshot_dataset_id,
@@ -8897,27 +8841,23 @@ class ExperimentRerunCellsV2View(APIView):
                     )
                     if failed_only:
                         cell_filter &= Q(status=CellStatus.ERROR.value)
-                    Cell.objects.filter(cell_filter).update(
-                        status=CellStatus.RUNNING.value, value=""
-                    )
-
-                    experiment.status = StatusType.RUNNING.value
-                    experiment.save(update_fields=["status"])
-
-                    eval_metric_ids = [
-                        str(m.id) for m in experiment.user_eval_template_ids.all()
-                    ]
-
-                    workflow_id = start_rerun_cells_v2_workflow(
-                        experiment_id=str(experiment.id),
-                        dataset_id=snapshot_dataset_id,
-                        prompt_config_ids=epc_ids,
-                        agent_config_ids=eac_ids,
-                        row_ids=row_ids,
-                        failed_only=failed_only,
-                        eval_template_ids=eval_metric_ids,
-                        max_concurrent_rows=data.get("max_concurrent_rows", 10),
-                    )
+                    with results_kept_unless_started(experiment):
+                        Column.objects.filter(id__in=all_col_ids).update(
+                            status=StatusType.RUNNING.value
+                        )
+                        Cell.objects.filter(cell_filter).update(
+                            status=CellStatus.RUNNING.value, value=""
+                        )
+                        workflow_id = _start_cells_rerun(
+                            experiment,
+                            dataset_id=snapshot_dataset_id,
+                            prompt_config_ids=epc_ids,
+                            agent_config_ids=eac_ids,
+                            row_ids=row_ids,
+                            failed_only=failed_only,
+                            eval_template_ids=eval_metric_ids,
+                            max_concurrent_rows=data.get("max_concurrent_rows", 10),
+                        )
 
                 elif source in (
                     SourceChoices.EXPERIMENT_EVALUATION.value,
@@ -8963,9 +8903,6 @@ class ExperimentRerunCellsV2View(APIView):
                     )
 
                     # Reset columns and cells
-                    Column.objects.filter(id__in=eval_column_ids).update(
-                        status=StatusType.RUNNING.value
-                    )
                     cell_filter = Q(
                         column_id__in=eval_column_ids,
                         dataset_id=snapshot_dataset_id,
@@ -8973,25 +8910,25 @@ class ExperimentRerunCellsV2View(APIView):
                     )
                     if failed_only:
                         cell_filter &= Q(status=CellStatus.ERROR.value)
-                    Cell.objects.filter(cell_filter).update(
-                        status=CellStatus.RUNNING.value, value=""
-                    )
-
-                    experiment.status = StatusType.RUNNING.value
-                    experiment.save(update_fields=["status"])
-
-                    workflow_id = start_rerun_cells_v2_workflow(
-                        experiment_id=str(experiment.id),
-                        dataset_id=snapshot_dataset_id,
-                        prompt_config_ids=[],
-                        agent_config_ids=[],
-                        row_ids=row_ids,
-                        failed_only=failed_only,
-                        eval_template_ids=metric_id_strs,
-                        max_concurrent_rows=data.get("max_concurrent_rows", 10),
-                        eval_only=True,
-                        edt_ids=edt_id_strs,
-                    )
+                    with results_kept_unless_started(experiment):
+                        Column.objects.filter(id__in=eval_column_ids).update(
+                            status=StatusType.RUNNING.value
+                        )
+                        Cell.objects.filter(cell_filter).update(
+                            status=CellStatus.RUNNING.value, value=""
+                        )
+                        workflow_id = _start_cells_rerun(
+                            experiment,
+                            dataset_id=snapshot_dataset_id,
+                            prompt_config_ids=[],
+                            agent_config_ids=[],
+                            row_ids=row_ids,
+                            failed_only=failed_only,
+                            eval_template_ids=metric_id_strs,
+                            max_concurrent_rows=data.get("max_concurrent_rows", 10),
+                            eval_only=True,
+                            edt_ids=edt_id_strs,
+                        )
 
                 elif source in (
                     SourceChoices.EVALUATION.value,
@@ -9018,9 +8955,6 @@ class ExperimentRerunCellsV2View(APIView):
                     )
 
                     # Reset only the specific cells
-                    Column.objects.filter(id__in=eval_column_ids).update(
-                        status=StatusType.RUNNING.value
-                    )
                     cell_filter = Q(
                         column_id__in=eval_column_ids,
                         dataset_id=snapshot_dataset_id,
@@ -9028,25 +8962,25 @@ class ExperimentRerunCellsV2View(APIView):
                     )
                     if failed_only:
                         cell_filter &= Q(status=CellStatus.ERROR.value)
-                    Cell.objects.filter(cell_filter).update(
-                        status=CellStatus.RUNNING.value, value=""
-                    )
-
-                    experiment.status = StatusType.RUNNING.value
-                    experiment.save(update_fields=["status"])
-
-                    workflow_id = start_rerun_cells_v2_workflow(
-                        experiment_id=str(experiment.id),
-                        dataset_id=snapshot_dataset_id,
-                        prompt_config_ids=[],
-                        agent_config_ids=[],
-                        row_ids=row_ids,
-                        failed_only=failed_only,
-                        eval_template_ids=metric_id_strs,
-                        max_concurrent_rows=data.get("max_concurrent_rows", 10),
-                        eval_only=True,
-                        base_eval_only=True,
-                    )
+                    with results_kept_unless_started(experiment):
+                        Column.objects.filter(id__in=eval_column_ids).update(
+                            status=StatusType.RUNNING.value
+                        )
+                        Cell.objects.filter(cell_filter).update(
+                            status=CellStatus.RUNNING.value, value=""
+                        )
+                        workflow_id = start_rerun_cells_v2_workflow(
+                            experiment_id=str(experiment.id),
+                            dataset_id=snapshot_dataset_id,
+                            prompt_config_ids=[],
+                            agent_config_ids=[],
+                            row_ids=row_ids,
+                            failed_only=failed_only,
+                            eval_template_ids=metric_id_strs,
+                            max_concurrent_rows=data.get("max_concurrent_rows", 10),
+                            eval_only=True,
+                            base_eval_only=True,
+                        )
 
                 else:
                     return self._gm.bad_request(
@@ -9102,9 +9036,11 @@ class ExperimentRerunCellsV2View(APIView):
                     runner.empty_or_create_evals_column(
                         eval_template_ids=without_columns
                     )
+                    # The workflow below scores them: the evaluation sweeper, which
+                    # takes waiting evaluations, must not as well.
                     experiment.user_eval_template_ids.filter(
                         id__in=without_columns
-                    ).update(status=StatusType.EXPERIMENT_EVALUATION.value)
+                    ).update(status=StatusType.RUNNING.value)
 
                 # Get EDT IDs — from cells if provided, otherwise all
                 if cells:
@@ -9186,11 +9122,6 @@ class ExperimentRerunCellsV2View(APIView):
                         status=409,
                     )
 
-                # Set columns to RUNNING
-                Column.objects.filter(id__in=eval_column_ids).update(
-                    status=StatusType.RUNNING.value
-                )
-
                 # Collect row_ids from cells or failed_only filter
                 row_ids = []
                 if cells:
@@ -9202,35 +9133,34 @@ class ExperimentRerunCellsV2View(APIView):
                     cell.value_infos = archive_cell_score(cell)
                     cell.status = CellStatus.RUNNING.value
                     cell.value = ""
-                if target_cells:
-                    Cell.objects.bulk_update(
-                        target_cells, ["status", "value", "value_infos"]
-                    )
 
-                # Set experiment to RUNNING
                 status_before = experiment.status
-                experiment.status = StatusType.RUNNING.value
-                experiment.save(update_fields=["status"])
-
-                # Start eval-only workflow
-                from tfc.temporal.experiments import start_rerun_cells_v2_workflow
-
                 try:
-                    workflow_id = start_rerun_cells_v2_workflow(
-                        experiment_id=str(experiment.id),
-                        dataset_id=snapshot_dataset_id,
-                        prompt_config_ids=[],
-                        agent_config_ids=[],
-                        row_ids=row_ids,
-                        failed_only=failed_only,
-                        eval_template_ids=metric_id_strs,
-                        max_concurrent_rows=data.get("max_concurrent_rows", 10),
-                        eval_only=True,
-                        edt_ids=edt_id_strs if cells else [],
-                    )
+                    with results_kept_unless_started(experiment):
+                        # Set columns and cells to RUNNING
+                        Column.objects.filter(id__in=eval_column_ids).update(
+                            status=StatusType.RUNNING.value
+                        )
+                        if target_cells:
+                            Cell.objects.bulk_update(
+                                target_cells, ["status", "value", "value_infos"]
+                            )
+                        # Start eval-only workflow
+                        workflow_id = _start_cells_rerun(
+                            experiment,
+                            dataset_id=snapshot_dataset_id,
+                            prompt_config_ids=[],
+                            agent_config_ids=[],
+                            row_ids=row_ids,
+                            failed_only=failed_only,
+                            eval_template_ids=metric_id_strs,
+                            max_concurrent_rows=data.get("max_concurrent_rows", 10),
+                            eval_only=True,
+                            edt_ids=edt_id_strs if cells else [],
+                        )
                 except Exception:
-                    # Nothing marked above stays running when nothing will
-                    # run it.
+                    # The earlier scores are back. The columns set up for a new
+                    # evaluation must not stay running when nothing will run it.
                     logger.exception(
                         "eval_only_rerun_not_started",
                         experiment_id=str(experiment.id),
@@ -9241,6 +9171,9 @@ class ExperimentRerunCellsV2View(APIView):
                         snapshot_dataset_id,
                         eval_column_ids,
                         metric_id_strs,
+                    )
+                    UserEvalMetric.objects.filter(id__in=without_columns).update(
+                        status=StatusType.INACTIVE.value
                     )
                     return self._gm.internal_server_error_response(
                         EVAL_RERUN_NOT_STARTED
@@ -9398,32 +9331,6 @@ class ExperimentRerunCellsV2View(APIView):
                 epc_ids = [key for key in epc_ids if row_ids_by_config[key]]
                 eac_ids = [key for key in eac_ids if row_ids_by_config[key]]
 
-            # Set columns to RUNNING
-            if all_column_ids:
-                Column.objects.filter(id__in=all_column_ids).update(
-                    status=StatusType.RUNNING.value
-                )
-
-            # Set cells to RUNNING
-            if all_column_ids:
-                cell_filter = Q(
-                    column_id__in=all_column_ids,
-                    dataset_id=snapshot_dataset_id,
-                )
-                if row_ids:
-                    cell_filter &= Q(row_id__in=row_ids)
-                if failed_only:
-                    cell_filter &= Q(status=CellStatus.ERROR.value)
-
-                Cell.objects.filter(cell_filter).update(
-                    status=CellStatus.RUNNING.value,
-                    value="",
-                )
-
-            # Set experiment to RUNNING
-            experiment.status = StatusType.RUNNING.value
-            experiment.save(update_fields=["status"])
-
             # Get eval template IDs for the workflow
             eval_template_ids = [
                 str(eid)
@@ -9432,20 +9339,38 @@ class ExperimentRerunCellsV2View(APIView):
                 )
             ]
 
-            # Start workflow
-            from tfc.temporal.experiments import start_rerun_cells_v2_workflow
+            with results_kept_unless_started(experiment):
+                # Set columns and cells to RUNNING
+                if all_column_ids:
+                    Column.objects.filter(id__in=all_column_ids).update(
+                        status=StatusType.RUNNING.value
+                    )
+                    cell_filter = Q(
+                        column_id__in=all_column_ids,
+                        dataset_id=snapshot_dataset_id,
+                    )
+                    if row_ids:
+                        cell_filter &= Q(row_id__in=row_ids)
+                    if failed_only:
+                        cell_filter &= Q(status=CellStatus.ERROR.value)
 
-            workflow_id = start_rerun_cells_v2_workflow(
-                experiment_id=str(experiment.id),
-                dataset_id=snapshot_dataset_id,
-                prompt_config_ids=epc_ids,
-                agent_config_ids=eac_ids,
-                row_ids=[] if row_ids_by_config is not None else list(set(row_ids)),
-                row_ids_by_config=row_ids_by_config,
-                failed_only=failed_only,
-                eval_template_ids=eval_template_ids,
-                max_concurrent_rows=data.get("max_concurrent_rows", 10),
-            )
+                    Cell.objects.filter(cell_filter).update(
+                        status=CellStatus.RUNNING.value,
+                        value="",
+                    )
+
+                # Start workflow
+                workflow_id = _start_cells_rerun(
+                    experiment,
+                    dataset_id=snapshot_dataset_id,
+                    prompt_config_ids=epc_ids,
+                    agent_config_ids=eac_ids,
+                    row_ids=[] if row_ids_by_config is not None else list(set(row_ids)),
+                    row_ids_by_config=row_ids_by_config,
+                    failed_only=failed_only,
+                    eval_template_ids=eval_template_ids,
+                    max_concurrent_rows=data.get("max_concurrent_rows", 10),
+                )
 
             logger.info(
                 f"Started rerun-cells workflow {workflow_id} for experiment {experiment.id}"
@@ -9641,7 +9566,7 @@ class ExperimentRerunCellsV2View(APIView):
                 ):
                     return self._gm.bad_request("Experiment not found.")
                 state = stage_subset_submission(
-                    locked[0], data, workspace, execution_key
+                    locked[0], data, workspace, execution_key, actor=request.user
                 )
         except ExecutionKeyConflict as error:
             still_running = _still_running_answer(data, error)

@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 
 import structlog
 
@@ -29,10 +31,11 @@ TOPICS_SOURCE = "topics"
 _EVENT_NAMESPACE = uuid.UUID("5d0f3c9e-7f3a-4c1e-9b6a-2e8d4a1f6c70")
 
 # Tokens each step sends and gets back, for estimates (the charge is always
-# the actual cost). Upper-end figures for the built-in engine: a session or a
-# user is read whole with its tool calls, up to 9,000 characters, with a reply
-# that quotes it, and classified 20 to a call.
-READ_TOKENS = (3_400, 600)
+# the actual cost). For the built-in engine: what real chats took on average,
+# read whole with their tool calls, with a reply that quotes them and the
+# thinking before it, and classified 20 to a call. One as long as is ever sent
+# (24,000 characters) takes two to three times the input, by its language.
+READ_TOKENS = (3_600, 1_100)
 CLASSIFY_TOKENS = (3_000, 800)
 CLASSIFY_BATCH = 20
 REPORT_TOKENS = (30_000, 6_000)
@@ -62,7 +65,7 @@ AGENT_ASK_TOKENS = (58_000, 4_700)
 # The insights-agent/v2 reader reads a unit's whole span graph with tools over
 # a few turns, each sending again what was read so far, inside its budgets
 # (characters read plus the graph's structure shown). So a unit costs about
-# its rendered size, up to those budgets, not a fixed 9,000 characters; one
+# its rendered size, up to those budgets, not a fixed figure; one
 # small enough is read whole in a single call. A typical unit's rendered
 # size: measured on the project's last report when there is one, else these.
 V2_UNIT_CHARS = {"traces": 24_000, "sessions": 60_000, "users": 120_000}
@@ -76,8 +79,9 @@ CHARS_PER_TOKEN = 4
 def read_tokens(
     contract: str | None = None, unit: str | None = None, unit_chars=None
 ) -> tuple[int, int]:
-    """Tokens reading one unit takes on ``contract``: a fixed upper-end figure
-    for the built-in engine and v1, the unit's size for v2."""
+    """Tokens reading one unit takes on ``contract``: a fixed figure for the
+    built-in engine and v1, what a chat of usual length takes
+    (``READ_TOKENS``: a long one takes more), the unit's size for v2."""
     from ee.agenthub.insights.agent import CONTRACT_V2
 
     if contract != CONTRACT_V2:
@@ -163,10 +167,16 @@ def largest_sample(
     high: int,
     step: int = 10,
     saved_categories: bool = False,
+    org_id=None,
     **sizing,
 ) -> int | None:
     """The largest sample from ``high`` down to ``low`` (in ``step``s) whose
-    report costs no more than ``credits_left``, or None when none does."""
+    report costs ``org_id``'s plan no more than ``credits_left``, or None when
+    none does."""
+    from ee.usage.services.plan_credits import billed_credits
+
+    # The plan is read once, not for each size: what is left, at model cost.
+    credits_left /= billed_credits(org_id, 100.0, EVENT, {"raw_cost_usd": 1}) / 100
     prices = _step_prices(**sizing)
     for size in range(high, low - 1, -step):
         cost = _run_cost(size, *prices, saved=saved_categories)
@@ -206,22 +216,25 @@ def applies() -> bool:
     return DeploymentMode.is_cloud()
 
 
-def _to_credits(cost_usd: float) -> float:
-    """AI credits for a model cost, by billing's conversion. Raises when the
-    billing config doesn't load."""
+def _to_credits(cost_usd: float, org_id=None) -> float:
+    """AI credits for a model cost, by billing's conversion: what ``org_id``'s
+    plan is billed for it, or without one what its usage event names. Raises
+    when the billing config doesn't load."""
     if not cost_usd or cost_usd <= 0:
         return 0.0
     from ee.usage.services.config import BillingConfig
+    from ee.usage.services.plan_credits import billed_credits
 
-    return round(BillingConfig.get().calculate_ai_credits(cost_usd), 4)
+    amount = round(BillingConfig.get().calculate_ai_credits(cost_usd), 4)
+    return billed_credits(org_id, amount, EVENT, {"raw_cost_usd": cost_usd})
 
 
-def credits(cost_usd: float) -> float:
-    """AI credits for a model cost; 0 for nothing spent (billing's own
-    conversion charges 1 credit for an unknown cost), or when the billing
-    config doesn't load."""
+def credits(cost_usd: float, org_id=None) -> float:
+    """AI credits for a model cost (``org_id``: see ``_to_credits``); 0 for
+    nothing spent (billing's own conversion charges 1 credit for an unknown
+    cost), or when the billing config doesn't load."""
     try:
-        return _to_credits(cost_usd)
+        return _to_credits(cost_usd, org_id)
     except Exception:
         logger.warning("insight_credit_conversion_unavailable", exc_info=True)
         return 0.0
@@ -259,7 +272,7 @@ def check(org, cost_usd: float, *, cap: float | None = None, used: float = 0.0):
         return None
     if cap is not None:
         try:
-            amount = _to_credits(cost_usd)
+            amount = _to_credits(cost_usd, org.id)
         except Exception as exc:
             logger.warning("insight_credit_check_unavailable", exc_info=True)
             raise CreditCheckUnavailable() from exc
@@ -272,7 +285,7 @@ def check(org, cost_usd: float, *, cap: float | None = None, used: float = 0.0):
         # No billing module: this deployment doesn't bill.
         return None
     try:
-        amount = _to_credits(cost_usd)
+        amount = _to_credits(cost_usd, org.id)
         if amount <= 0:
             return None
         result = with_pause_budgets(
@@ -295,6 +308,7 @@ def charge(
     unpriced: bool = False,
     models: dict | None = None,
     properties: dict | None = None,
+    recorded: tuple[float, datetime] | None = None,
 ) -> float:
     """Emit the usage event for model calls that cost ``cost_usd``. Returns
     the credits charged (0 when nothing was spent). Never raises: the user's
@@ -303,8 +317,10 @@ def charge(
     models the step ran on, by tier: the agent's for a step on the agent
     (empty when it couldn't say), else (None) this deployment's.
     ``properties`` are extra event properties (a Topics project and its
-    units); the built-in keys always win over them."""
-    amount = credits(cost_usd)
+    units); the built-in keys always win over them. ``recorded`` is a charge
+    written down when it was made and sent only now, its cost no longer
+    known: its credits and its time, which are the event's."""
+    amount = credits(cost_usd) if recorded is None else recorded[0]
     if not org_id or amount <= 0:
         return 0.0
     if models is None:
@@ -318,7 +334,7 @@ def charge(
             **extra,
             "source": source,
             "source_id": str(source_id),
-            "raw_cost_usd": str(cost_usd),
+            **({"raw_cost_usd": str(cost_usd)} if recorded is None else {}),
             "fast_model": models.get(FAST) or "",
             "thinking_model": models.get(THINKING) or "",
         }
@@ -332,18 +348,24 @@ def charge(
             )
         if unpriced or getattr(spend, "unpriced", False):
             properties["unpriced"] = True
+        given: dict[str, Any] = {}
+        if event_id:
+            given["event_id"] = event_id
+        if recorded is not None:
+            given["timestamp"] = recorded[1]
         event = UsageEvent(
             org_id=str(org_id),
             event_type=EVENT,
             amount=amount,
             properties=properties,
-            **({"event_id": event_id} if event_id else {}),
+            **given,
         )
         emit(event)
     except Exception:
         logger.exception("insight_usage_emit_failed", org_id=str(org_id), source=source)
         return 0.0
-    return amount
+    # A recorded charge is what the plan is billed already.
+    return (credits(cost_usd, org_id) or amount) if recorded is None else amount
 
 
 def charge_run(run) -> float:

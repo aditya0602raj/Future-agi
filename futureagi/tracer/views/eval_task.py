@@ -18,6 +18,7 @@ from django.db.models import (
     OuterRef,
     Prefetch,
     Q,
+    Subquery,
     Sum,
     Value,
 )
@@ -576,7 +577,7 @@ def _bounded_usage_aggregation_candidates_queryset(base_qs):
 def _bounded_usage_aggregation_rows(base_qs):
     """Read a deterministic, finite newest-first aggregation candidate page.
 
-    Candidate IDs are materialized before any ObservationSpan join. Date
+    Candidate IDs are materialized before any ObservationSpan read. Date
     filters applied by the caller can therefore inspect at most 5,000 point
     identities rather than scanning an eval task's entire history.
     """
@@ -619,10 +620,22 @@ def _hydrate_usage_aggregation_rows(candidate_ids, *, span_start=None, span_end=
         deleted=False,
         observation_span_id__isnull=False,
     )
+    if span_start is not None or span_end is not None:
+        # The collector stores spans in ClickHouse only, so most results have no
+        # Postgres span. Those are placed by their own creation time, the clock
+        # the rest of this endpoint uses. The span is read in a subquery because
+        # the null check above makes Django inner join it, which drops them.
+        span_created_at = ObservationSpan._base_manager.filter(
+            pk=OuterRef("observation_span_id")
+        ).values("created_at")
+        rows_qs = rows_qs.alias(
+            usage_row_time=Coalesce(Subquery(span_created_at), "created_at")
+        )
+    # In a Q, because mypy's Django plugin rejects an alias as a filter keyword.
     if span_start is not None:
-        rows_qs = rows_qs.filter(observation_span__created_at__gte=span_start)
+        rows_qs = rows_qs.filter(Q(usage_row_time__gte=span_start))
     if span_end is not None:
-        rows_qs = rows_qs.filter(observation_span__created_at__lte=span_end)
+        rows_qs = rows_qs.filter(Q(usage_row_time__lte=span_end))
     _ensure_usage_aggregation_json_bounded(rows_qs)
     return list(
         rows_qs.order_by("-created_at", "-id").values(
@@ -1669,6 +1682,45 @@ def _eval_task_progress_by_id(tasks):
     # reported 100 % on the route that renders the task table.
     return {
         task_id: progress_block(counts_by_task[task_id]) for task_id in historical_ids
+    }
+
+
+def _webhook_signing_secret(request, task):
+    """The key of the task's deliveries, for a person who may edit the task."""
+    from tracer.services.eval_tasks.webhook import signing_secret
+
+    workspace = getattr(request, "workspace", None)
+    if (
+        not task.webhook_url
+        or workspace is None
+        or not request.user.can_write_to_workspace(workspace)
+    ):
+        return None
+    return signing_secret(task)
+
+
+def _spend_limit_state(task):
+    """What the task page says about the weekly spend limit, decided by the
+    gate every run asks (``gates.spend_gate``)."""
+    from tracer.selectors.eval_tasks.progress import rows_held_by_spend_limit
+    from tracer.services.eval_tasks.gates import SPEND_UNKNOWN_REASON, spend_gate
+
+    limit = task.weekly_spend_limit_usd
+    if limit is None:
+        return {
+            "weekly_spend_limit_usd": None,
+            "spend_limit_reached": False,
+            "spend_limit_reason": None,
+            "spend_limit_holds_rows": False,
+        }
+    held_back = spend_gate(task)
+    reason = "spend_unknown" if held_back == SPEND_UNKNOWN_REASON else "limit_reached"
+    return {
+        # Plain digits: "12.5", never "12.500000" or "1E+1".
+        "weekly_spend_limit_usd": f"{limit.normalize():f}",
+        "spend_limit_reached": held_back is not None,
+        "spend_limit_reason": reason if held_back else None,
+        "spend_limit_holds_rows": rows_held_by_spend_limit(task).exists(),
     }
 
 
@@ -2895,8 +2947,9 @@ class EvalTaskView(SamplingPreviewMixin, BaseModelViewSetMixin, ModelViewSet):
             # Soft-deleted rows are excluded (intentional departure from the
             # legacy path) so rollups reflect the user's current view of
             # the data. For compatibility, optional explicit bounds apply
-            # inclusively to the linked span's created_at. With no explicit
-            # bounds this stays task-wide and avoids a span join entirely.
+            # inclusively to the linked span's created_at, or to the result's
+            # own when the span has no Postgres row. With no explicit bounds
+            # this stays task-wide and reads no span at all.
             #
             # Spans-only semantics: session-target rows (``observation_span_id
             # IS NULL``) are excluded from both aggregations so the row set
@@ -3910,16 +3963,25 @@ class EvalTaskView(SamplingPreviewMixin, BaseModelViewSetMixin, ModelViewSet):
             "filters",
             "sampling_rate",
             "sampling_policy",
+            "weekly_spend_limit_usd",
+            "run_condition",
+            "webhook_url",
+            "webhook_condition",
             "spans_limit",
             "evals",
             "run_type",
         ]
+        # Null removes these; for the others it means "not sent".
+        clearable = (
+            "sampling_policy",
+            "weekly_spend_limit_usd",
+            "run_condition",
+            "webhook_condition",
+        )
 
         for field in allowed_fields:
             value = validated_data.get(field)
-            if value is not None or (
-                field == "sampling_policy" and field in validated_data
-            ):
+            if value is not None or (field in clearable and field in validated_data):
                 update_fields[field] = value
 
         return update_fields
@@ -3953,7 +4015,7 @@ class EvalTaskView(SamplingPreviewMixin, BaseModelViewSetMixin, ModelViewSet):
             eval_configs = list(
                 self._scope_custom_eval_config_queryset(
                     CustomEvalConfig.objects.using("default").select_related(
-                        "eval_template"
+                        "eval_template", "project"
                     )
                 )
                 .filter(eval_tasks=queryset)
@@ -3969,6 +4031,9 @@ class EvalTaskView(SamplingPreviewMixin, BaseModelViewSetMixin, ModelViewSet):
             evals_rich = []
             for eval_config in eval_configs:
                 template = eval_config.eval_template
+                # The version a run uses, not merely the one stored: a pin to
+                # a deleted version runs the default.
+                version = eval_config.live_pinned_version()
                 evals_rich.append(
                     {
                         "id": str(eval_config.id),
@@ -3985,6 +4050,10 @@ class EvalTaskView(SamplingPreviewMixin, BaseModelViewSetMixin, ModelViewSet):
                         ),
                         "outputType": (
                             template.output_type_normalized if template else None
+                        ),
+                        "pinned_version": str(version.id) if version else None,
+                        "pinned_version_number": (
+                            version.version_number if version else None
                         ),
                     }
                 )
@@ -4005,6 +4074,12 @@ class EvalTaskView(SamplingPreviewMixin, BaseModelViewSetMixin, ModelViewSet):
                 "last_run": queryset.last_run,
                 "run_type": queryset.run_type,
                 "row_type": queryset.row_type,
+                **_spend_limit_state(queryset),
+                "run_condition": queryset.run_condition,
+                # The URL can hold a token, so it is never sent back.
+                "webhook_configured": bool(queryset.webhook_url),
+                "webhook_condition": queryset.webhook_condition,
+                "webhook_signing_secret": _webhook_signing_secret(request, queryset),
             }
 
             _ensure_eval_task_response_bounded(result)

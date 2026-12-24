@@ -43,6 +43,8 @@ TEMPORAL_ACTIVITY_MODULES = [
     "model_hub.tasks.insights",
     "model_hub.tasks.agent",
     "model_hub.tasks.dataset_embeddings",
+    # Few-shot vector tombstones of cascaded feedback deletes
+    "model_hub.tasks.feedback_vectors",
     "model_hub.tasks.optimisation_runner",
     "model_hub.tasks.prompt_template_optimizer",
     "model_hub.tasks.develop_dataset",
@@ -70,10 +72,15 @@ TEMPORAL_ACTIVITY_MODULES = [
     "tracer.tasks.eval_block_alerts",
     # ClickHouse span tombstones of Postgres trace, session and version deletes
     "tracer.tasks.span_tombstones",
+    # Retry of what a trace delete could not finish on the request
+    "tracer.tasks.trace_delete_cascade",
     # Attachment recording imports/derivatives/sweeps (no-op when disabled)
     "tracer.tasks.attachment_recordings",
     # Offloaded observe media purge (PII redaction on) and prefix sweeps
     "tracer.tasks.media_purge",
+    # Observe exports, and the dispatch-export-schedules schedule's activity
+    "tracer.tasks.bulk_export",
+    "tracer.tasks.export_schedule",
     "tracer.services.feed_escalation",
     # The sweep-lost-insight-runs schedule's activity
     "tfc.temporal.insights.activities",
@@ -126,6 +133,9 @@ TEMPORAL_ACTIVITY_MODULES = [
     "tfc.temporal.schedules.agentcc_key_rotation",
     # org retention enforcement (gateway logs, eval results, simulation recordings)
     "tfc.temporal.schedules.agentcc_mcp_approvals",
+    # Unconfirmed removals of shared MCP keys, and MCP tool review
+    "tfc.temporal.schedules.agentcc_mcp_credentials",
+    "tfc.temporal.schedules.agentcc_mcp_revisions",
     "tfc.temporal.schedules.agentcc_retention",
     "tfc.temporal.schedules.data_retention",
     # Self-hosted deployment registration and usage heartbeat

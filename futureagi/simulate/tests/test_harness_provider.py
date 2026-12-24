@@ -5219,7 +5219,21 @@ def test_all_hosted_intake_serializers_accept_fi_vars_and_reject_reserved_case_i
         assert "environment_values" in rerun_bad.errors
 
 
-@pytest.mark.parametrize("name", ["GOOGLE_API_KEY", "GROQ_API_KEY"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "GOOGLE_API_KEY",
+        "GROQ_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "MOONSHOT_API_KEY",
+        "OPENROUTER_API_KEY",
+        "TOGETHER_API_KEY",
+        "FIREWORKS_API_KEY",
+        "XAI_API_KEY",
+        "CEREBRAS_API_KEY",
+        "PERPLEXITY_API_KEY",
+    ],
+)
 def test_an_unprobed_model_key_groups_with_model_keys_and_waives_no_vertex_file(name):
     from simulate.services.harness_credential_probes import (
         LLM_API_KEYS,
@@ -5564,9 +5578,10 @@ def test_a_google_generative_ai_key_read_by_the_code_is_a_required_gemini_key():
     )
 
 
-def test_non_catalog_agent_service_api_keys_are_surfaced_as_required():
+def test_non_catalog_agent_service_api_keys_are_surfaced_as_unverifiable(settings):
     from simulate.services.harness_provider import _connector_credential_readiness
 
+    settings.HARNESS_PREFLIGHT_SOURCE_INSPECTION_ENABLED = True
     readiness = _connector_credential_readiness(
         _auto_readiness_payload(),
         source_api_keys=[
@@ -5583,12 +5598,65 @@ def test_non_catalog_agent_service_api_keys_are_surfaced_as_required():
         "CARTESIA_API_KEY",
         "CEREBRAS_API_KEY",
         "DEEPGRAM_API_KEY",
+    ]
+    rows = _readiness_rows(readiness, readiness["missing"])
+    assert all(val == (True, "missing") for val in rows.values())
+    assert readiness["unverifiable"] == [
         "EXA_SEARCH_API_KEY",
         "NIM_API_KEY",
         "QDRANT_API_KEY",
     ]
-    rows = _readiness_rows(readiness, readiness["missing"])
-    assert all(val == (True, "missing") for val in rows.values())
+    rows = _readiness_rows(readiness, readiness["unverifiable"])
+    assert all(val == (False, "warn") for val in rows.values())
+
+
+@pytest.mark.parametrize("listed_by_the_agent_reading", [False, True])
+def test_a_newer_model_key_only_the_code_reads_is_optional_beside_a_given_one(
+    listed_by_the_agent_reading,
+):
+    from simulate.services.harness_provider import _connector_credential_readiness
+
+    name = "PERPLEXITY_API_KEY"
+    readiness = _connector_credential_readiness(
+        _auto_readiness_payload(
+            secret_refs={"OPENAI_API_KEY": agent_version_secret_ref("OPENAI_API_KEY")}
+        ),
+        source_api_keys=["OPENAI_API_KEY", name],
+        scan_required_envs=[name] if listed_by_the_agent_reading else [],
+    )
+
+    if listed_by_the_agent_reading:
+        assert readiness["missing"] == [name]
+        assert _readiness_rows(readiness, [name]) == {name: (True, "missing")}
+    else:
+        assert readiness["missing"] == []
+        assert _readiness_rows(readiness, [name]) == {name: (False, "optional")}
+
+
+@pytest.mark.parametrize(
+    "reads",
+    [
+        {"optional_source_api_keys": ["OPENAI_API_KEY", "PERPLEXITY_API_KEY"]},
+        {
+            "source_api_keys": ["PERPLEXITY_API_KEY", "XAI_API_KEY"],
+            "nullable_source_api_keys": ["PERPLEXITY_API_KEY", "XAI_API_KEY"],
+        },
+    ],
+)
+def test_newer_model_keys_form_no_choice_beside_a_given_one(reads):
+    from simulate.services.harness_provider import _connector_credential_readiness
+
+    readiness = _connector_credential_readiness(
+        _auto_readiness_payload(
+            secret_refs={
+                "ANTHROPIC_API_KEY": agent_version_secret_ref("ANTHROPIC_API_KEY")
+            }
+        ),
+        **reads,
+    )
+
+    assert readiness["missing"] == []
+    assert readiness["report"]["credential_choices"] == []
 
 
 def test_required_wins_when_merging_scan_gate_and_gateway_detectors():
@@ -6048,6 +6116,39 @@ def test_source_upload_empty_after_skip_dirs_uses_common_error_envelope():
     assert {"status", "type", "code", "detail", "message"} <= set(response.data)
 
 
+def test_source_upload_keeps_source_in_build_dist_and_target_folders():
+    from django.http import QueryDict
+    from django.utils.datastructures import MultiValueDict
+
+    kept = [
+        "agent/build/prompts.py",
+        "dist/index.js",
+        "lib/site-packages/tool.py",
+        "target/main.py",
+    ]
+    sent = [*kept, "node_modules/pkg/idx.js"]
+    data = QueryDict("", mutable=True)
+    data.setlist("paths", sent)
+    data["name"] = "agent"
+    request = SimpleNamespace(
+        META={},
+        FILES=MultiValueDict(
+            {"files": [SimpleUploadedFile(f"f{i}", b"x") for i in range(len(sent))]}
+        ),
+        data=data,
+        user=SimpleNamespace(organization=SimpleNamespace(id="org-1")),
+    )
+
+    with patch(
+        "simulate.services.hosted_harness_gateway.store_source_archive",
+        return_value={"source_id": "src-1", "source_fingerprint": None},
+    ) as put:
+        response = HostedHarnessProvider().source_upload(request)
+
+    assert response.status_code == 201
+    assert put.call_args.args[-2:] == (kept, "agent")
+
+
 @pytest.mark.django_db
 @override_settings(HARNESS_PROVIDER="sandbox")
 def test_sandbox_create_forwards_typed_credentials_as_environment_values(user):
@@ -6300,3 +6401,50 @@ def test_sandbox_preflight_resolves_github_ref_to_commit_sha_before_forwarding(u
     assert forwarded["github_repository"] == "acme/agent"
     assert forwarded["github_ref"] == "main"
     assert forwarded["github_commit_sha"] == resolved_sha
+
+
+def test_multi_provider_nullable_keys_satisfied_by_single_openai_key():
+    """Mindgenius-style repos with ANTHROPIC/DEEPSEEK/MOONSHOT/OPENAI nullable keys
+    join the model_provider OR-group and are satisfied when OPENAI_API_KEY is given."""
+    from simulate.services.harness_provider import _connector_credential_readiness
+
+    payload = {
+        "source": {"kind": "github", "repository": "acme/mindgenius"},
+        "agent": {"connector": "auto", "config": {}, "secret_refs": {}},
+    }
+    nullable = [
+        "ANTHROPIC_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "MOONSHOT_API_KEY",
+        "OPENAI_API_KEY",
+    ]
+    unsatisfied = _connector_credential_readiness(
+        payload,
+        nullable_source_api_keys=nullable,
+    )
+    assert unsatisfied["report"]["credential_choices"] == [
+        {
+            **_MODEL_PROVIDER_CHOICE,
+            "satisfied": False,
+            "options": [[key] for key in nullable],
+        }
+    ]
+    assert unsatisfied["missing"] == nullable
+
+    payload_with_openai = {
+        "source": {"kind": "github", "repository": "acme/mindgenius"},
+        "agent": {
+            "connector": "auto",
+            "config": {},
+            "secret_refs": {"OPENAI_API_KEY": "ref-openai"},
+        },
+    }
+    readiness = _connector_credential_readiness(
+        payload_with_openai,
+        nullable_source_api_keys=nullable,
+    )
+    assert readiness["missing"] == []
+    choices = readiness["report"]["credential_choices"]
+    assert len(choices) == 1
+    assert choices[0]["satisfied"] is True
+    assert choices[0]["options"] == [[key] for key in nullable]

@@ -61,8 +61,9 @@ logger = structlog.get_logger(__name__)
 #     raise ValueError on unparseable inputs so the runner reports Error.
 # 50: detect_hallucination treats both context and input as grounding sources
 #     so outputs faithfully reflecting an inaccurate input premise are not flagged.
-# 51: tone gets an explicit choice_scores mapping, so installs seeded earlier
-#     re-seed it instead of keeping the empty mapping.
+# 51: latency_check, fleiss_kappa and code_complexity score 0 again when the
+#     graded text cannot be parsed: an error stops an SDK batch and drops the
+#     row from an average. Only audio_signal_metrics still raises (its settings).
 SYSTEM_EVALS_VERSION = 51
 
 # Postgres advisory-lock key. Serialises concurrent seed_evals() calls
@@ -107,6 +108,9 @@ def seed_evals(dry_run=False, force=False, verbose=False):
 
     from model_hub.models.choices import OwnerChoices
     from model_hub.models.evals_metric import EvalTemplate
+    from tracer.services.eval_tasks.reconciler import (
+        carry_revisions_over_template_refresh,
+    )
 
     with transaction.atomic():
         # Serialise concurrent seeders. pg_advisory_xact_lock releases at
@@ -214,7 +218,10 @@ def seed_evals(dry_run=False, force=False, verbose=False):
                 "allow_copy",
                 "updated_at",
             ]
-            system_templates.bulk_update(to_update, update_fields)
+            # An upgrade is not a user edit: continuous eval tasks keep their
+            # results instead of re-running, and re-billing, their history.
+            with carry_revisions_over_template_refresh([t.pk for t in to_update]):
+                system_templates.bulk_update(to_update, update_fields)
 
         # Update version cache
         try:

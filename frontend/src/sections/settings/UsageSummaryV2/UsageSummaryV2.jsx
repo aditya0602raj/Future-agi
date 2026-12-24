@@ -31,6 +31,7 @@ import {
 } from "@mui/material";
 import Section from "src/components/section";
 import MetricStrip from "src/components/metric-strip";
+import LoadFailedState from "src/components/load-failed-state";
 import Iconify from "src/components/iconify";
 import axios, { endpoints } from "src/utils/axios";
 import { fCurrency, fUsage } from "src/utils/format-number";
@@ -40,6 +41,7 @@ import { runPolicyKey } from "src/api/simulate-environments/runPolicy";
 import SimulationRunLimitCard from "./SimulationRunLimitCard";
 import UsageChart from "./UsageChart";
 import WorkspaceBreakdown from "./WorkspaceBreakdown";
+import { formatTierRange, formatUsageUnit } from "./usage-units";
 
 // ── Config ────────────────────────────────────────────────────────────────
 
@@ -80,14 +82,14 @@ const DIMENSION_CONFIG = {
     label: "Simulation",
   },
   text_sim_tokens: {
-    icon: "solar:play-circle-linear",
+    icon: "solar:file-search-linear",
     colorIndex: 3,
-    label: "Simulation",
+    label: "Text Simulation",
   },
   voice_sim_minutes: {
-    icon: "solar:play-circle-linear",
-    colorIndex: 3,
-    label: "Simulation",
+    icon: "solar:microphone-3-linear",
+    colorIndex: 5,
+    label: "Voice Simulation",
   },
   tracing_events: {
     icon: "solar:chart-2-linear",
@@ -110,6 +112,14 @@ const SIMULATION_SUBLABEL_BY_KEY = {
   rl_environment_model_usd: "Model credits",
 };
 
+const OLD_SIMULATION_KEYS = new Set(["text_sim_tokens", "voice_sim_minutes"]);
+
+// A plan from before Pricing V2 gives each of these meters its own allowance
+// and price steps. The new plans send neither.
+const hasOldPlanTerms = (dim) =>
+  OLD_SIMULATION_KEYS.has(dim.key) &&
+  (Number(dim.free_allowance || 0) > 0 || dim.tier_breakdown?.length > 0);
+
 /**
  * Fold separate Text/Voice/RL Simulation dimensions into a single unified
  * Simulation usage card while retaining every source dimension for drill-down.
@@ -117,13 +127,16 @@ const SIMULATION_SUBLABEL_BY_KEY = {
  * Heterogeneous quantities (tokens, minutes, USD) are never summed together;
  * the folded card aggregates by USD cost while preserving per-source metrics
  * in ``simulation_breakdown`` and ``source_dimensions``.
+ *
+ * Organizations on an older plan keep one card per meter: a card in USD cannot
+ * show an allowance of tokens or minutes.
  */
 export function foldSimulationDimensions(dimensions) {
   if (!Array.isArray(dimensions) || dimensions.length === 0) return [];
   const simDims = dimensions.filter((d) =>
     SIMULATION_DIMENSION_KEYS.has(d?.key),
   );
-  if (simDims.length === 0) return dimensions;
+  if (simDims.length === 0 || simDims.some(hasOldPlanTerms)) return dimensions;
 
   const primary =
     simDims.find((d) => d.key === "rl_environment_model_usd") ||
@@ -173,8 +186,12 @@ export function foldSimulationDimensions(dimensions) {
       free_allowance: 0,
       estimated_cost: totalCost,
       has_activity: hasActivity,
+      // The card is in USD, its price steps are in the unit of their meter.
       tier_breakdown: simDims.flatMap((d) =>
-        Array.isArray(d.tier_breakdown) ? d.tier_breakdown : [],
+        (d.tier_breakdown || []).map((tier) => ({
+          ...tier,
+          unit: d.display_unit,
+        })),
       ),
       simulation_breakdown: subMetrics,
       source_dimensions: simDims,
@@ -201,12 +218,6 @@ const dimensionColor = (theme, config) =>
   config.colorIndex === undefined
     ? undefined
     : seriesColor(theme, config.colorIndex);
-
-function getSingularUnit(unit) {
-  if (!unit) return "unit";
-  if (/^[A-Z]+$/.test(unit)) return unit;
-  return unit.endsWith("s") ? unit.slice(0, -1) : unit;
-}
 
 function formatTierRate(rateStr) {
   if (rateStr == null) return "$0";
@@ -246,7 +257,8 @@ function formatUsageNumber(value, unit, { exact = false } = {}) {
 }
 
 function formatUsage(value, unit, options) {
-  return `${formatUsageNumber(value, unit, options)} ${unit}`;
+  const unitName = formatUsageUnit(unit, normalizeUsageValue(value, unit));
+  return `${formatUsageNumber(value, unit, options)} ${unitName}`;
 }
 
 function parseTierRate(rate) {
@@ -397,6 +409,12 @@ function DimensionCard({ dim, periodCaption, periodMonthCount }) {
 
   const usagePct = freeAllowance > 0 ? (currentUsage / freeAllowance) * 100 : 0;
   const isOverFree = usagePct > 100;
+
+  const tierUnits = new Set(
+    (dim.tier_breakdown || []).map((tier) => tier.unit || dim.display_unit),
+  );
+  const rangeUnit =
+    tierUnits.size === 1 ? formatUsageUnit([...tierUnits][0]) : "";
 
   return (
     <Section variant="panel" sx={{ p: 0, overflow: "hidden" }}>
@@ -594,7 +612,7 @@ function DimensionCard({ dim, periodCaption, periodMonthCount }) {
                   }}
                 >
                   <Typography variant="overline" color="text.secondary">
-                    {`Range${dim.display_unit ? ` (${dim.display_unit})` : ""}`}
+                    {`Range${rangeUnit ? ` (${rangeUnit})` : ""}`}
                   </Typography>
                   <Typography
                     variant="overline"
@@ -634,14 +652,20 @@ function DimensionCard({ dim, periodCaption, periodMonthCount }) {
                     }}
                   >
                     <Typography variant="caption" color="text.secondary">
-                      {tier.range}
+                      {formatTierRange(tier.range)}
                     </Typography>
                     <Typography
                       variant="caption"
                       color="text.secondary"
                       sx={{ textAlign: "right" }}
                     >
-                      {fUsage(tier.usage, dim.display_unit)}
+                      {fUsage(
+                        tier.usage,
+                        formatUsageUnit(
+                          tier.unit || dim.display_unit,
+                          tier.usage,
+                        ),
+                      )}
                     </Typography>
                     <Typography
                       variant="caption"
@@ -649,7 +673,8 @@ function DimensionCard({ dim, periodCaption, periodMonthCount }) {
                       sx={{ textAlign: "right" }}
                     >
                       {formatTierRate(tier.rate)}/
-                      {getSingularUnit(dim.display_unit)}
+                      {formatUsageUnit(tier.unit || dim.display_unit, 1) ||
+                        "unit"}
                     </Typography>
                     <Typography
                       variant="caption"
@@ -682,6 +707,7 @@ const dimensionPropType = PropTypes.shape({
     PropTypes.shape({
       range: PropTypes.string,
       rate: PropTypes.string,
+      unit: PropTypes.string,
       cost: PropTypes.number,
     }),
   ),
@@ -857,7 +883,12 @@ export default function UsageSummaryV2() {
     setIsRefreshing(false);
   }, [queryClient]);
 
-  const { data: overview, isLoading } = useQuery({
+  const {
+    data: overview,
+    isLoading,
+    refetch: refetchOverview,
+    isRefetching: isRefetchingOverview,
+  } = useQuery({
     queryKey: ["v2-usage-overview", periodParams],
     queryFn: () =>
       axios.get(endpoints.settings.v2.usageOverview, {
@@ -958,6 +989,17 @@ export default function UsageSummaryV2() {
     );
   }
 
+  // A failed read must not show $0 of charges and "No usage data yet".
+  if (!overview) {
+    return (
+      <LoadFailedState
+        title="Usage couldn't be loaded"
+        onRetry={refetchOverview}
+        retrying={isRefetchingOverview}
+      />
+    );
+  }
+
   const addonFeesUsd =
     typeof overview?.addon_fees_usd === "number"
       ? overview.addon_fees_usd
@@ -971,11 +1013,13 @@ export default function UsageSummaryV2() {
 
   return (
     <Box>
-      {/* Pending add-on cancellation notice */}
+      {/* Pending cancellation notice. Boost, Scale and Enterprise are add-ons;
+          Team and Business are the plan itself. */}
       {overview?.pending_cancel && (
         <Alert severity="warning" sx={{ mb: 2 }}>
-          You&apos;ve requested to cancel your add-on. Your plan will become
-          inactive
+          You&apos;ve requested to cancel your{" "}
+          {overview.is_v2_subscription === true ? "plan" : "add-on"}. Your plan
+          will become inactive
           {overview.cancel_at
             ? ` on ${new Date(overview.cancel_at).toLocaleDateString()}`
             : " at the end of the current billing cycle"}
@@ -1426,7 +1470,13 @@ function DimensionDetail({ dimensions, period, periodEnd }) {
           </Typography>
           <Stack direction="row" spacing={1} alignItems="center">
             <Typography variant="caption" color="text.disabled">
-              {fUsage(activeSource.current_usage, activeSource.display_unit)}{" "}
+              {fUsage(
+                activeSource.current_usage,
+                formatUsageUnit(
+                  activeSource.display_unit,
+                  activeSource.current_usage,
+                ),
+              )}{" "}
               total
             </Typography>
           </Stack>

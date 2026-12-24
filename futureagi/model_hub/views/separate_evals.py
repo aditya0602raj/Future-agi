@@ -145,6 +145,7 @@ from model_hub.services import (
 from model_hub.services.composite_versions import (
     CompositeVersionNotRestorable,
     _resolve_child_pinned_versions,
+    _truncate_utf16,
     _validate_child_matches_axis,
 )
 from model_hub.services.eval_log_source_navigation import (
@@ -160,6 +161,7 @@ from model_hub.services.eval_template_as_of import (
     differing_graded_fields,
     resolve_version_model,
     resolved_snapshot_values,
+    version_check_records,
 )
 from model_hub.services.eval_template_as_of import (
     apply_version_to_template as _apply_version_snapshot_to_template,
@@ -190,6 +192,7 @@ from model_hub.utils.function_eval_params import (
     has_function_params_schema,
     normalize_eval_runtime_config,
 )
+from model_hub.utils.judge_instructions import with_instructions
 from model_hub.utils.SQL_queries import SQLQueryHandler
 from model_hub.views.utils.evals import (
     EVALUATION_FAILED_REASON,
@@ -251,15 +254,30 @@ except ImportError:
 PLAYGROUND_CALL_METADATA_KEYS = ("agent_description", "language", "initial_message")
 
 
-def playground_call_metadata(call_metadata: Any) -> dict:
-    """The allow-listed part of a call's metadata, for the playground judge."""
+def playground_call_metadata(
+    call_metadata: Any, execution_metadata: Any = None
+) -> dict:
+    """The allow-listed part of a call's metadata, for the playground judge.
+
+    A large run stores its repeated prompts once on the run and only names them
+    on each call, so the agent's description is read as the run grader reads it.
+    """
     if not isinstance(call_metadata, dict):
         return {}
-    return {
+    from simulate.services.call_metadata_prompts import resolve_call_metadata_prompt
+
+    kept = {
         key: call_metadata[key]
         for key in PLAYGROUND_CALL_METADATA_KEYS
         if key in call_metadata
     }
+    if "agent_description" not in kept:
+        description = resolve_call_metadata_prompt(
+            call_metadata, "agent_description", execution_metadata=execution_metadata
+        )
+        if description is not None:
+            kept["agent_description"] = description
+    return kept
 
 
 def _is_recording_key(key: Any) -> bool:
@@ -455,7 +473,9 @@ def load_playground_call(request, org, call_id, run_test_id=None):
             "error_message": call.error_message,
             "message_count": call.message_count,
             "response_time_ms": call.response_time_ms,
-            "call_metadata": playground_call_metadata(call.call_metadata),
+            "call_metadata": playground_call_metadata(
+                call.call_metadata, call.test_execution.execution_metadata
+            ),
             "analysis_data": call.analysis_data or {},
             "evaluation_data": call.evaluation_data or {},
             "eval_outputs": call.eval_outputs or {},
@@ -4593,7 +4613,9 @@ class EvalTemplateUpdateView(APIView):
                     )
                     if not keep_stored_keys:
                         template.config["required_keys"] = sorted(extracted_keys)
-                    template.config["rule_prompt"] = req.instructions
+                    template.config = with_instructions(
+                        template.config, req.instructions
+                    )
                     if _auto_flags:
                         di = template.config.get("data_injection") or {}
                         di.update(_auto_flags)
@@ -4700,6 +4722,16 @@ class EvalTemplateUpdateView(APIView):
                 if req.code is not None:
                     if template.config is None:
                         template.config = {}
+                    # Only an unpublished draft may be saved without code while
+                    # it is written: an eval in use never loses its stored code.
+                    if (
+                        not req.code.strip()
+                        and str(template.config.get("code") or "").strip()
+                        and (template.visible_ui or not req.is_draft)
+                    ):
+                        return self._gm.bad_request(
+                            "Code is required for code-type evaluations."
+                        )
                     template.config["code"] = req.code
                     template.config["eval_type_id"] = "CustomCodeEval"
                     template.eval_type = "code"
@@ -5107,6 +5139,10 @@ class EvalTemplateVersionCreateView(APIView):
                 # Use live template.config; FE-supplied snapshot is incomplete.
                 effective_config = copy.deepcopy(template.config or {})
                 supplied_snapshot = req.config_snapshot or {}
+                try:
+                    check_records = version_check_records(template, supplied_snapshot)
+                except ValueError as exc:
+                    return self._gm.bad_request(str(exc))
                 mapping_provided = (
                     "jev_mapping" in request.validated_data
                     or "jev_mapping" in supplied_snapshot
@@ -5147,7 +5183,7 @@ class EvalTemplateVersionCreateView(APIView):
                 version = EvalTemplateVersion.objects.create_version(
                     eval_template=template,
                     prompt_messages=effective_config.get("messages") or [],
-                    config_snapshot=effective_config,
+                    config_snapshot={**effective_config, **check_records},
                     criteria=req.criteria or template.criteria or "",
                     model=req.model or template.model or "",
                     user=request.user,
@@ -5787,6 +5823,27 @@ def _validate_retained_pin(child_id: str, existing_pin: Any) -> None:
         )
 
 
+def _validate_jury_seats(
+    parent: EvalTemplate, child_map: dict[str, EvalTemplate]
+) -> None:
+    # Every run refuses a jury whose seat has no child, so a child list that
+    # leaves such a seat would stop the whole composite.
+    jury = (parent.config or {}).get("jury") or {}
+    seat_ids = [
+        seat["id"]
+        for seat in jury.get("seats", [])
+        if seat["kind"] == "eval" and seat["child_id"] not in child_map
+    ]
+    if seat_ids:
+        # The app shows a message of 240 characters at most, so cut the list.
+        listed = _truncate_utf16(", ".join(seat_ids), 80)
+        raise ValueError(
+            f"Jury seats still use an evaluation you removed: {listed}. Point each "
+            "seat to another evaluation saved in this composite or remove it, save the "
+            "jury, then save again."
+        )
+
+
 class CompositeEvalDetailView(APIView):
     """
     GET /model-hub/eval-templates/<id>/composite/
@@ -6063,6 +6120,10 @@ class CompositeEvalDetailView(APIView):
                         return self._gm.bad_request(
                             "One or more child template IDs are invalid or not accessible."
                         )
+                    try:
+                        _validate_jury_seats(parent, child_map)
+                    except ValueError as ve:
+                        return self._gm.bad_request(str(ve))
                     child_qs = [child_map[cid] for cid in req.child_template_ids]
                     # Prevent nested composites
                     for c in child_qs:
@@ -9082,6 +9143,7 @@ def _execute_playground_eval(
     use_working_copy=False,
     resolved_version=None,
     playground_call_id=None,
+    actor_user_id=None,
 ):
     """Run a validated playground evaluation with its resolved contexts."""
     gm = GeneralMethods()
@@ -9108,6 +9170,8 @@ def _execute_playground_eval(
             # The call found above, by the id it was found by, so a
             # recalculate from this run's log is checked against it.
             playground_call_id=playground_call_id,
+            # The signed-in user an agent evaluator's tools run as.
+            actor_user_id=actor_user_id,
         )
 
         return gm.success_response(
@@ -9442,6 +9506,7 @@ class EvalPlayGroundAPIView(APIView):
                     resolve_session_fields,
                 )
                 from tracer.utils.eval import (
+                    EvalInputError,
                     SessionMappingLimitExceeded,
                     _process_session_mapping,
                     session_mapping_limits,
@@ -9529,6 +9594,9 @@ class EvalPlayGroundAPIView(APIView):
                         "eval_playground_session_mapping_failed",
                         error_type=type(ve).__name__,
                     )
+                    if isinstance(ve, EvalInputError):
+                        # Names only the caller's mapping and session id.
+                        return self._gm.bad_request(str(ve))
                     return self._gm.bad_request("Session mapping could not be resolved")
                 except SpanContentUnavailable as exc:
                     # A mapped span's full content is gone, and its preview is
@@ -9829,6 +9897,7 @@ class EvalPlayGroundAPIView(APIView):
                 playground_call_id=(
                     _playground_call.context["id"] if _playground_call else None
                 ),
+                actor_user_id=str(request.user.pk),
             )
 
         except (TrajectoryContentUnavailable, TrajectoryHydrationUnavailable):
@@ -9988,7 +10057,22 @@ class EvalPlayGroundFeedbackAPIView(APIView):
                 recalc_org = getattr(request, "organization", None)
                 if recalc_org is None:
                     recalc_org = request.user.organization
-                detect_uuid = bool(config.get("is_futureagi_eval", True))
+                # Only a deterministic evaluator reads a bare id in its inputs
+                # as a knowledge base. The template says which one runs again:
+                # the log's flag also covers another type, and can be missing.
+                template_config = None
+                if log.source_id:
+                    template_config = (
+                        EvalTemplate.no_workspace_objects.filter(id=log.source_id)
+                        .values_list("config", flat=True)
+                        .first()
+                    )
+                eval_type_id = (template_config or {}).get("eval_type_id")
+                detect_uuid = (
+                    eval_type_id == "DeterministicEvaluator"
+                    if eval_type_id
+                    else bool(config.get("is_futureagi_eval", True))
+                )
                 try:
                     validate_scoped_knowledge_bases(
                         config,
@@ -10003,19 +10087,30 @@ class EvalPlayGroundFeedbackAPIView(APIView):
                 except KnowledgeBaseUnavailable as exc:
                     return self._gm.bad_request(str(exc))
 
+            # The feedback belongs to the workspace of its run: that workspace
+            # lists it, and later runs there can use it as an example.
+            run_workspace = getattr(request, "workspace", None)
+            feedback_workspace_id = log.workspace_id or getattr(
+                run_workspace, "id", None
+            )
             try:
-                feedback = Feedback.objects.get(
+                # No workspace filter: the log is already checked, and feedback
+                # saved without a workspace would be missed and saved twice.
+                feedback = Feedback.no_workspace_objects.filter(
                     source_id=log_id,
                     source=SourceChoices.EVAL_PLAYGROUND.value,
                     organization=getattr(request, "organization", None)
                     or request.user.organization,
-                )
+                ).latest("created_at")
                 feedback.value = value
                 if explanation:
                     feedback.explanation = explanation
                 if action_type:
                     feedback.action_type = action_type
-                feedback.save(update_fields=["value", "explanation", "action_type"])
+                feedback.workspace_id = feedback.workspace_id or feedback_workspace_id
+                feedback.save(
+                    update_fields=["value", "explanation", "action_type", "workspace"]
+                )
                 # print(f"[FEEDBACK] Updated existing feedback id={feedback.id} source_id={log_id} value='{value}' explanation='{explanation}' action_type='{action_type}'", flush=True)
 
             except Feedback.DoesNotExist:
@@ -10041,7 +10136,7 @@ class EvalPlayGroundFeedbackAPIView(APIView):
                     action_type=action_type,
                     organization=getattr(request, "organization", None)
                     or request.user.organization,
-                    workspace=None,
+                    workspace_id=feedback_workspace_id,
                 )
                 print(
                     f"[FEEDBACK] Created new feedback id={feedback.id} source_id={log_id} eval_template={eval_template.id if eval_template else None} value='{value}' explanation='{explanation}' action_type='{action_type}'",
@@ -10066,7 +10161,7 @@ class EvalPlayGroundFeedbackAPIView(APIView):
                     inputs_formater=required_keys,
                     insert=True,
                     organization_id=org_for_embedding,
-                    workspace_id=None,
+                    workspace_id=feedback.workspace_id,
                 )
             except Exception:
                 import traceback
@@ -10773,6 +10868,7 @@ class TestEvaluationTemplateAPIView(APIView):
                 test=True,
                 source="eval_playground_test",
                 workspace=workspace,
+                actor_user_id=str(request.user.pk),
             )
 
             return self._gm.success_response(response)

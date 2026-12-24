@@ -8,6 +8,7 @@ its ownership check), or a Jinja prompt renders as Mustache. Experiment cell
 values are inserted as written, never HTML-escaped.
 """
 
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest import mock
 
@@ -24,6 +25,7 @@ from model_hub.models.experiments import (
 )
 from model_hub.models.run_prompt import PromptTemplate, PromptVersion
 from model_hub.services.experiment_config_resolver import (
+    experiment_template_format,
     prompt_settings_changed,
     resolve_prompt_config,
     snapshot_template_format,
@@ -317,6 +319,156 @@ class TestExperimentRendersInSavedFormat:
         assert out[0]["content"][0]["text"] == (
             "In: {&quot;q&quot;: &quot;a &lt; b &amp; c&quot;}"
         )
+
+
+@pytest.mark.django_db
+class TestExperimentsFromBeforeTheUpgrade:
+    """They rendered with Jinja whatever format the version was saved in, and
+    keep doing so on every run, with list cells as their JSON text. They also
+    keep the settings they stored, without their version's tools and settings."""
+
+    BEFORE = datetime(2020, 1, 1, tzinfo=UTC)
+
+    @pytest.fixture
+    def make_old_epc(self, make_epc):
+        def make(*args, **kwargs):
+            epc = make_epc(*args, **kwargs)
+            epc.experiment_dataset.created_at = self.BEFORE
+            if epc.prompt_version:
+                epc.prompt_version.created_at = self.BEFORE
+            return epc
+
+        return make
+
+    @pytest.mark.parametrize("saved_format", ["mustache", "jinja", None])
+    def test_it_renders_with_jinja_again(self, make_old_epc, dataset_row, saved_format):
+        epc = make_old_epc(JINJA_TEXT, saved_format, LLM_FORM_CONFIGURATION)
+        assert _resolved_format(epc) is None
+        assert _render_like_experiment_run(epc, dataset_row) == "Hi Karthik!"
+        assert _prompt_chain(epc, dataset_row) == "user: Hi Karthik!"
+
+    def test_a_list_cell_stays_json_text(self, make_old_epc, dataset_row):
+        dataset, row = dataset_row
+        Cell.objects.filter(dataset=dataset, row=row, column__name="ctx").update(
+            value='["a", "b"]'
+        )
+        epc = make_old_epc("In: {{ctx}}", "jinja", LLM_FORM_CONFIGURATION)
+        assert _render_like_experiment_run(epc, dataset_row) == 'In: ["a", "b"]'
+
+    def test_the_settings_a_run_stores_do_not_change_the_next_run(self, make_old_epc):
+        epc = make_old_epc(JINJA_TEXT, "mustache", LLM_FORM_CONFIGURATION)
+        epc.configuration = resolve_prompt_config(epc)["configuration"]
+        assert _resolved_format(epc) is None
+        assert not prompt_settings_changed(
+            epc, epc.model_config, epc.model_params, LLM_FORM_CONFIGURATION
+        )
+
+    @pytest.mark.parametrize(
+        "text,saved_format", [(MUSTACHE_TEXT, "mustache"), (JINJA_TEXT, "jinja")]
+    )
+    def test_a_version_saved_after_the_upgrade_uses_its_format(
+        self, make_old_epc, dataset_row, text, saved_format
+    ):
+        # Editing an experiment to use a new version keeps the variant's record.
+        epc = make_old_epc(text, saved_format, LLM_FORM_CONFIGURATION)
+        epc.prompt_version.created_at = datetime.now(UTC)
+        assert _resolved_format(epc) == saved_format
+        assert _render_like_experiment_run(epc, dataset_row) == "Hi Karthik!"
+
+    def test_inline_prompts_converted_after_the_upgrade_keep_jinja(
+        self, make_old_epc, dataset_row
+    ):
+        # The conversion saves the old prompt in a new version without a format.
+        epc = make_old_epc(JINJA_TEXT, None, LLM_FORM_CONFIGURATION)
+        epc.prompt_version.created_at = datetime.now(UTC)
+        assert _resolved_format(epc) is None
+        assert _render_like_experiment_run(epc, dataset_row) == "Hi Karthik!"
+
+    def test_its_own_format_is_used(self, make_old_epc):
+        epc = make_old_epc(MUSTACHE_TEXT, None, {"template_format": "mustache"})
+        assert _resolved_format(epc) == "mustache"
+
+    TOOLS = [{"name": "lookup", "config": {"function": {"name": "lookup"}}}]
+    # The old form saved limits in camelCase, which no run read.
+    OLD_PARAMS = {"temperature": 0.5, "maxTokens": 50, "topP": None}
+
+    def _with_version_settings(self, epc):
+        """The version has tools and settings, the variant the old form's."""
+        epc.prompt_version.prompt_config_snapshot["configuration"].update(
+            tools=self.TOOLS,
+            temperature=0.9,
+            max_tokens=100,
+            response_format="json_object",
+        )
+        epc.model_params = dict(self.OLD_PARAMS)
+        return epc
+
+    def test_a_rerun_uses_the_settings_the_first_run_used(self, make_old_epc):
+        epc = self._with_version_settings(
+            make_old_epc(JINJA_TEXT, "jinja", LLM_FORM_CONFIGURATION)
+        )
+        resolved = resolve_prompt_config(epc)
+        # Equal to what is stored, so the worker does not rewrite the record.
+        assert resolved["configuration"] == LLM_FORM_CONFIGURATION
+        assert resolved["model_params"] == self.OLD_PARAMS
+        assert resolved["model_config"] == {}
+
+    def test_a_converted_inline_prompt_keeps_its_stored_settings(self, make_old_epc):
+        # The conversion saves a new version without a format.
+        epc = self._with_version_settings(
+            make_old_epc(JINJA_TEXT, None, LLM_FORM_CONFIGURATION)
+        )
+        epc.prompt_version.created_at = datetime.now(UTC)
+        resolved = resolve_prompt_config(epc)
+        assert resolved["configuration"] == LLM_FORM_CONFIGURATION
+        assert resolved["model_params"] == self.OLD_PARAMS
+
+    def test_an_inline_prompt_keeps_its_stored_settings(self, make_old_epc):
+        epc = make_old_epc(messages=[], configuration=LLM_FORM_CONFIGURATION)
+        epc.model_params = dict(self.OLD_PARAMS)
+        resolved = resolve_prompt_config(epc)
+        assert resolved["configuration"] == LLM_FORM_CONFIGURATION
+        assert resolved["model_params"] == self.OLD_PARAMS
+
+    @pytest.mark.parametrize("new_part", ["variant", "version"])
+    def test_a_new_variant_or_version_uses_the_version_settings(
+        self, make_old_epc, new_part
+    ):
+        epc = self._with_version_settings(
+            make_old_epc(JINJA_TEXT, "jinja", LLM_FORM_CONFIGURATION)
+        )
+        record = {"variant": epc.experiment_dataset, "version": epc.prompt_version}
+        record[new_part].created_at = datetime.now(UTC)
+        resolved = resolve_prompt_config(epc)
+        assert resolved["configuration"]["tools"] == self.TOOLS
+        assert resolved["model_params"] == {
+            "temperature": 0.5,
+            "max_tokens": 50,
+            "response_format": "json_object",
+        }
+
+    def test_saving_it_unchanged_is_not_a_settings_change(self, make_old_epc):
+        # The editor sends snake_case names and leaves nulls out.
+        epc = self._with_version_settings(
+            make_old_epc(JINJA_TEXT, "jinja", LLM_FORM_CONFIGURATION)
+        )
+        sent = {"temperature": 0.5, "max_tokens": 50}
+        configuration = {"tools": [], "tool_choice": "auto"}
+        assert not prompt_settings_changed(epc, {}, sent, configuration)
+        assert prompt_settings_changed(
+            epc, {}, {**sent, "max_tokens": 60}, configuration
+        )
+        assert prompt_settings_changed(
+            epc, {}, sent, {**configuration, "tools": self.TOOLS}
+        )
+
+    def test_rows_dispatched_without_a_format(self):
+        # Rows the previous version dispatched, and inline prompt configs.
+        old = SimpleNamespace(created_at=self.BEFORE)
+        new = SimpleNamespace(created_at=datetime.now(UTC))
+        assert experiment_template_format({}, old) is None
+        assert experiment_template_format({}, new) == "mustache"
+        assert experiment_template_format({"template_format": "jinja"}, old) == "jinja"
 
 
 class TestNativePromptRows:

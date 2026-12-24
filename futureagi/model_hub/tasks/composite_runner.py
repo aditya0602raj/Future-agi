@@ -30,7 +30,6 @@ import json
 import logging
 from typing import Any
 
-from django.db import transaction
 from django.db.models import prefetch_related_objects
 
 from evaluations.usage_step import log_unreadable_step
@@ -233,35 +232,21 @@ class CompositeEvaluationRunner:
             template=self.template,
         )
 
-    def _get_or_create_column(self) -> Column:
-        column_config = self._get_column_config()
-        with transaction.atomic():
-            dataset_obj = Dataset.no_workspace_objects.select_for_update().get(
-                id=self.dataset.id
-            )
-            try:
-                column, created = Column.objects.get_or_create(**column_config)
-            except Exception:
-                column = Column.objects.get(
-                    dataset=column_config["dataset"],
-                    source=column_config["source"],
-                    source_id=column_config["source_id"],
-                    deleted=False,
-                )
-                created = False
+    def _get_or_create_column(self, row_ids: list[str] | None = None) -> Column:
+        # Identity is dataset/source/source_id; a saved-version switch retypes
+        # the existing column instead of creating a second one. The retype
+        # resets only the rows this run evaluates (row_ids when row-scoped);
+        # in an experiment it keeps each settled failed-row outcome.
+        from model_hub.services.composite_result_columns import (
+            get_or_create_result_column,
+        )
 
-            if created:
-                if self.experiment_dataset:
-                    column.status = StatusType.RUNNING.value
-                    column.save(update_fields=["status"])
-                    self.experiment_dataset.columns.add(column)
-                else:
-                    order = dataset_obj.column_order or []
-                    order.append(str(column.id))
-                    dataset_obj.column_order = order
-                    dataset_obj.save(update_fields=["column_order"])
-
-        return column
+        return get_or_create_result_column(
+            self._get_column_config(),
+            experiment_dataset=self.experiment_dataset,
+            upstream_column=self.column,
+            row_ids=row_ids,
+        )
 
     # ------------------------------------------------------------------
     # Row mapping resolution
@@ -289,7 +274,8 @@ class CompositeEvaluationRunner:
             replace_column_id=replace_column_id,
             column_id=active_column_id,
             run_prompt_column=False,
-            runner=None,
+            # An experiment maps "output": the answer of the variant it scores.
+            runner=self,
             eval_template_name=self.template.name,
         )
 
@@ -315,12 +301,16 @@ class CompositeEvaluationRunner:
         it via source_id = "{column.id}-sourceid-{user_eval_metric.id}"
         (see develop_dataset.py composite eval creation).
         """
-        return Column.objects.filter(
-            dataset=self.dataset,
-            source=SourceChoices.EVALUATION_REASON.value,
-            source_id=f"{column.id}-sourceid-{self.user_eval_metric.id}",
-            deleted=False,
-        ).first()
+        return (
+            Column.objects.filter(
+                dataset=self.dataset,
+                source=SourceChoices.EVALUATION_REASON.value,
+                source_id=f"{column.id}-sourceid-{self.user_eval_metric.id}",
+                deleted=False,
+            )
+            .order_by("created_at", "id")
+            .first()
+        )
 
     def _write_cell(
         self,
@@ -533,7 +523,7 @@ class CompositeEvaluationRunner:
         try:
             self._set_metric_status(StatusType.RUNNING.value)
 
-            column = self._get_or_create_column()
+            column = self._get_or_create_column(row_ids)
 
             rows_qs = Row.objects.filter(
                 dataset_id=self.dataset.id, deleted=False
@@ -579,7 +569,13 @@ class CompositeEvaluationRunner:
 
             self.jury_run = begin_run(self, rows)
 
+            from model_hub.services.experiment_utils import is_user_eval_stopped
+
+            stopped = False
             for row in rows:
+                stopped = is_user_eval_stopped(self.user_eval_metric_id)
+                if stopped:
+                    break
                 self._run_single_row(row, column, weight_overrides)
 
             if self.jury_run:
@@ -589,6 +585,17 @@ class CompositeEvaluationRunner:
             if not row_ids:
                 column.status = StatusType.COMPLETED.value
                 column.save(update_fields=["status"])
+
+            if stopped or is_user_eval_stopped(self.user_eval_metric_id):
+                # Stopped or deleted on the way: no more rows are sent or charged,
+                # and its status stays. Cells set running just after the Stop
+                # marked the others are marked here.
+                from model_hub.utils.eval_cell_status import mark_eval_cells_stopped
+
+                mark_eval_cells_stopped(
+                    self.user_eval_metric, reason="Evaluation stopped by user"
+                )
+                return
 
             self._set_metric_status(StatusType.COMPLETED.value)
         except Exception as e:

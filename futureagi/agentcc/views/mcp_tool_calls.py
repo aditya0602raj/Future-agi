@@ -1,6 +1,5 @@
 from datetime import UTC
 
-from django.conf import settings
 from django.http import JsonResponse, StreamingHttpResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -10,7 +9,9 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.views import APIView
 
 from accounts.utils import get_user_organization
+from agentcc import mcp_features
 from agentcc.models import AgentccToolCall
+from agentcc.permissions import may_change_gateway
 from agentcc.serializers.contracts import AgentccErrorResponseSerializer
 from agentcc.serializers.mcp_tool_calls import (
     AgentccToolCallDetailResponseSerializer,
@@ -22,6 +23,8 @@ from agentcc.serializers.mcp_tool_calls import (
 from agentcc.services import mcp_tool_call_export as export
 from agentcc.services import siem_redactor
 from agentcc.services.mcp_tool_call_outcomes import approvals_for
+from agentcc.views.mcp_analytics import filter_scope
+from tfc.permissions.rbac import _is_workspace_bound_key
 from tfc.utils.api_contracts import validated_request
 from tfc.utils.api_errors import build_error_envelope
 from tfc.utils.general_methods import GeneralMethods
@@ -46,12 +49,10 @@ _TOOL_CALL_ERRORS = {
 
 
 def tool_call_unavailable(*, download: bool = False):
-    if not getattr(settings, "AGENTCC_MCP_TOOL_CALLS_ENABLED", True):
+    if not mcp_features.tool_calls_enabled():
         code = "mcp_tool_calls_disabled"
         message = "MCP tool-call logs are off on this deployment."
-    elif download and not getattr(
-        settings, "AGENTCC_MCP_TOOL_CALL_DOWNLOADS_ENABLED", True
-    ):
+    elif download and not mcp_features.tool_call_downloads_enabled():
         code = "mcp_tool_call_downloads_disabled"
         message = "MCP tool-call downloads are off on this deployment."
     else:
@@ -97,7 +98,14 @@ class _MCPToolCallView(APIView):
         organization = self._organization(request)
         if organization is None:
             return AgentccToolCall.objects.none()
-        return AgentccToolCall.objects.filter(organization=organization)
+        queryset = AgentccToolCall.objects.filter(organization=organization)
+        # A row can hold a call's arguments and result, so only an Owner or Admin
+        # reads other people's. A workspace-bound key never acts with that role.
+        if _is_workspace_bound_key(request) or not may_change_gateway(
+            request.user, organization
+        ):
+            queryset = queryset.filter(user_id=str(request.user.pk))
+        return queryset
 
     def _filtered_queryset(self, request):
         params = request.query_params
@@ -126,6 +134,14 @@ class _MCPToolCallView(APIView):
             if billing_mode not in {"byok", "managed"}:
                 raise ValueError("billing_mode must be byok or managed")
             queryset = queryset.filter(billing_mode=billing_mode)
+
+        scope = params.get("scope", "").strip()
+        if scope and scope != "all":
+            if scope not in {"personal", "workspace"}:
+                raise ValueError("scope must be all, personal or workspace")
+            # The rule Analytics counts a call's scope by, so the call log it
+            # opens lists the calls it counted.
+            queryset = filter_scope(self._organization(request), queryset, scope)
 
         for parameter, lookup in (
             ("min_latency_ms", "latency_ms__gte"),

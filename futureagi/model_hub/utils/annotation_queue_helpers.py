@@ -1,6 +1,7 @@
 import math
 import uuid
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, TypedDict
 
 import structlog
@@ -104,13 +105,20 @@ TRACE_IN_PROGRESS_ADD_ERROR = (
     "Trace is still in progress and can't be added to an annotation queue yet."
 )
 
-# A trace's root span is terminal (the trace is complete and addable) once its
-# status reaches OK / ERROR; any other value (e.g. UNSET) means still in progress.
+# Statuses that by themselves say a trace's root span has finished.
 _TERMINAL_SPAN_STATUSES = frozenset({"OK", "ERROR"})
 
 
-def _is_terminal_span_status(status):
-    return (status or "").upper() in _TERMINAL_SPAN_STATUSES
+def _is_finished_root_span(root_span):
+    """Whether a trace's root span has finished (the trace is complete, addable)."""
+    status = getattr(root_span, "status", None)
+    if (status or "").upper() in _TERMINAL_SPAN_STATUSES:
+        return True
+    # UNSET is the OpenTelemetry default, so a finished span may keep it. A span
+    # sent without an end can be stored as ending in 1970: compare with the start.
+    start_time = getattr(root_span, "start_time", None)
+    end_time = getattr(root_span, "end_time", None)
+    return bool(start_time and end_time and end_time > start_time)
 
 
 def _automation_rule_filter_error_message(exc):
@@ -188,8 +196,8 @@ def _trace_project_workspace_filter(workspace):
 def is_source_available_for_annotation(source_type, source_obj):
     """Return ``(is_available, reason)`` for a single queue add-item.
 
-    CH-native: a trace is in progress while its CH root span has not reached a
-    terminal status (OK / ERROR); otherwise it's addable. ``source_obj`` is the
+    CH-native: a trace is in progress until its CH root span has finished (see
+    :func:`_is_finished_root_span`); then it's addable. ``source_obj`` is the
     duck-typed :class:`_CHTraceSource` the resolver already built, so its
     ``root_span`` is in hand — no extra CH read. A source with no resolvable root
     never reaches here (the resolver returns ``None`` first); defensively, a
@@ -198,27 +206,33 @@ def is_source_available_for_annotation(source_type, source_obj):
     if source_type != QueueItemSourceType.TRACE.value:
         return True, None
     root_span = getattr(source_obj, "root_span", None)
-    if root_span is None or _is_terminal_span_status(
-        getattr(root_span, "status", None)
-    ):
+    if root_span is None or _is_finished_root_span(root_span):
         return True, None
     return False, TRACE_IN_PROGRESS_ADD_ERROR
 
 
 def filter_available_source_ids_for_annotation(
-    source_type, source_ids, *, organization=None, workspace=None, project_id=None
+    source_type,
+    source_ids,
+    *,
+    organization=None,
+    workspace=None,
+    project_id=None,
+    deadline=None,
 ):
     """Split resolved filter-mode trace IDs into available / unavailable.
 
     CH-native mirror of :func:`is_source_available_for_annotation` for the bulk
-    filter path: a trace is in progress while its CH root span is not terminal.
+    filter path: a trace is in progress until its CH root span has finished.
     Reads the roots LEAN in one batched call (OOM-safe) via
     :func:`_batch_ch_trace_roots`, scoped by ``project_id`` (the filter selection is
     per-project). A trace with no CH root reads as available (it was never resolvable
     as in-progress). FAIL OPEN on a CH error — a transient read must not silently
-    drop every add. ``organization`` / ``workspace`` are already applied upstream by
-    ``resolve_filtered_trace_ids``. Returns ``(available_ids, unavailable_count,
-    unavailable_message, previews_by_id)`` preserving input order. Never query PG.
+    drop every add; a caller with a ``deadline`` must check it again afterwards,
+    because a read stopped by it fails open too. ``organization`` / ``workspace``
+    are already applied upstream by ``resolve_filtered_trace_ids``. Returns
+    ``(available_ids, unavailable_count, unavailable_message, previews_by_id)``
+    preserving input order. Never query PG.
 
     ``previews_by_id`` ({trace_id: payload}) hands the caller the grid preview built
     from the roots this function already read, so the add path can persist
@@ -233,13 +247,14 @@ def filter_available_source_ids_for_annotation(
         ordered_ids,
         project_id=str(project_id) if project_id else None,
         caller="add_items",
+        deadline=deadline,
     )
 
     def _available(trace_id):
         root = roots_by_trace.get(trace_id)
         # No CH root → available (matches the single-add no-root branch); else
-        # addable only once the root span reaches a terminal status.
-        return root is None or _is_terminal_span_status(getattr(root, "status", None))
+        # addable only once the root span has finished.
+        return root is None or _is_finished_root_span(root)
 
     available_ids = [sid for sid in ordered_ids if _available(sid)]
     previews_by_id = {}
@@ -581,7 +596,9 @@ class DefaultQueueArchived(Exception):
         self.queue = queue
 
 
-def resolve_default_queue_for_source(source_type, source_obj, organization, user):
+def resolve_default_queue_for_source(
+    source_type, source_obj, organization, user, *, request=None
+):
     """Return the active default ``AnnotationQueue`` for *source_obj*, creating
     one if neither an active nor an archived default exists for the scope.
 
@@ -589,11 +606,11 @@ def resolve_default_queue_for_source(source_type, source_obj, organization, user
     orphaned ``prototype_run`` not linked to a project) so callers can
     decide whether to attribute the score elsewhere or skip queue scoping.
 
-    Raises :class:`DefaultQueueArchived` when the scope's default queue is
-    archived: it is neither restored nor replaced here, because restoring
-    needs the queue configure check. Reusing an active default queue adds the
-    user as an annotator only; the creator of a new default queue is its
-    manager.
+    An archived default queue is restored when *request* passes the queue
+    configure check, as get-or-create-default does; otherwise it is neither
+    restored nor replaced and :class:`DefaultQueueArchived` is raised. Reusing
+    or restoring a default queue adds the user as an annotator only; the
+    creator of a new default queue is its manager.
 
     NOTE: this is the single source of truth for "what queue does an
     inline/auto-created score belong to". Score writes from
@@ -647,7 +664,16 @@ def resolve_default_queue_for_source(source_type, source_obj, organization, user
         .first()
     )
     if archived:
-        raise DefaultQueueArchived(archived)
+        from model_hub.views.annotation_queues import (
+            _can_configure_queue,
+            _restore_archived_default_queue,
+        )
+
+        if request is None or not _can_configure_queue(archived, request):
+            raise DefaultQueueArchived(archived)
+        _restore_archived_default_queue(archived)
+        _ensure_default_queue_annotator(archived, user)
+        return archived
 
     scope_obj = next(iter(lookup.values()))
     workspace = getattr(scope_obj, "workspace", None)
@@ -793,12 +819,16 @@ def _ensure_default_queue_member_can_manage(queue, user):
     )
 
 
-def resolve_default_queue_item_for_source(source_type, source_obj, organization, user):
+def resolve_default_queue_item_for_source(
+    source_type, source_obj, organization, user, *, request=None
+):
     """Return a ``QueueItem`` on the source's default queue, creating both
     the queue and the item if they don't exist yet.
 
     Used by score writes to guarantee every Score has a ``queue_item``.
     Returns ``None`` when the source has no resolvable default-queue scope.
+    *request* decides whether an archived default queue may be restored; see
+    :func:`resolve_default_queue_for_source`.
 
     *source_obj* may be either a Django model instance (uses ``.pk``) or
     a CH-loaded dataclass like :class:`CHSpan` (uses ``.id``); the FK
@@ -824,7 +854,7 @@ def resolve_default_queue_item_for_source(source_type, source_obj, organization,
         return None
 
     queue = resolve_default_queue_for_source(
-        source_type, source_obj, organization, user
+        source_type, source_obj, organization, user, request=request
     )
     if not queue:
         return None
@@ -1220,6 +1250,22 @@ def pinned_source_project_ids(
     )
 
 
+def source_read_project_ids(pinned_project_ids, *, organization=None, workspace=None):
+    """Projects a ClickHouse read of a bare trace / span id looks in.
+
+    The pin when there is one, else every project the caller can reach: another
+    tenant can hold a copy of the same id, and an unscoped read may answer with
+    that copy only. ``None`` (no limit) when the caller can reach more than
+    ``_MAX_SOURCE_SCOPE_PROJECTS``; callers compare the project they get back.
+    """
+    if pinned_project_ids is not None:
+        return pinned_project_ids
+    project_ids, over_cap = _org_workspace_project_scope(
+        organization=organization, workspace=workspace
+    )
+    return None if over_cap else project_ids
+
+
 def _tenant_scoped_project(project_id, *, organization=None, workspace=None):
     """Tenant gate for CH-resolved collector sources: return the PG ``Project`` for
     *project_id* iff accessible to the org/workspace, else ``None``. ``organization``
@@ -1254,8 +1300,8 @@ class _CHTraceSource:
     Exposes the soft id the add path stores (``.id`` / ``.pk`` = trace_id), the
     ``.project_id``, and the resolved ``.root_span`` (:class:`CHSpan`). Mirrors how a
     collector observation_span is duck-typed as a bare CHSpan. The in-progress guard
-    reads ``.root_span.status`` (terminal = addable) — the trace already resolved
-    from its CH root, so no extra read is needed.
+    reads the status and times of ``.root_span`` (finished = addable) — the trace
+    already resolved from its CH root, so no extra read is needed.
     """
 
     def __init__(self, trace_id, root_span):
@@ -1780,7 +1826,12 @@ _CH_TRACE_ID_BATCH = 500
 
 
 def _batch_ch_trace_roots(
-    trace_ids, *, project_id=None, caller="render", raise_on_error=False
+    trace_ids,
+    *,
+    project_id=None,
+    caller="render",
+    raise_on_error=False,
+    deadline=None,
 ):
     """Batch CH read of each trace's root span for a render/availability path:
     ``{str(trace_id): CHSpan}`` over *trace_ids* (chunked, LEAN).
@@ -1797,6 +1848,7 @@ def _batch_ch_trace_roots(
     *project_id* is omitted the ``trace_ids`` are already tenant-scoped by the caller.
     CH error → ``{}`` (FAIL OPEN — the per-item branch then does its own point-read
     or renders the ``deleted`` sentinel), or re-raised with ``raise_on_error``.
+    No chunk starts after ``deadline`` (optional); running out is a read error too.
     Backs :class:`CollectorSourceCache` so a list page over CH traces does one read
     per chunk, not one per item."""
     if not trace_ids:
@@ -1809,6 +1861,8 @@ def _batch_ch_trace_roots(
     try:
         with get_reader() as reader:
             for start in range(0, len(ids), _CH_TRACE_ID_BATCH):
+                if deadline is not None:
+                    deadline.remaining_ms(floor_ms=1)
                 chunk = ids[start : start + _CH_TRACE_ID_BATCH]
                 for span in reader.roots_by_trace_ids(
                     chunk,
@@ -1979,7 +2033,7 @@ class CollectorSourceCache:
 
         ``raise_on_error`` re-raises a CH error from any of these reads (a write
         path); by default the failed kind resolves empty (FAIL OPEN)."""
-        item_list = list(items or [])
+        item_list = single_source_items(items)
         if not item_list:
             return cls()
 
@@ -2170,7 +2224,8 @@ def render_source_cache(items):
         pass
     spans, sessions, trace_roots = {}, {}, {}
     unreadable = {}
-    for item in items or []:
+    # The two sides of a pair are read apart: one of them may still be shown.
+    for item in single_source_items(items):
         try:
             cache = CollectorSourceCache.for_items([item])
         except _TRAJECTORY_READ_ERRORS as exc:
@@ -2269,7 +2324,7 @@ def dataset_cells_by_row(items):
     the UUID-vs-str lookup mismatch)."""
     row_ids = [
         str(item.dataset_row_id)
-        for item in items or []
+        for item in single_source_items(items)
         if getattr(item, "source_type", None) == QueueItemSourceType.DATASET_ROW.value
         and getattr(item, "dataset_row_id", None)
     ]
@@ -2826,18 +2881,59 @@ def preview_payload_for_source(source_type, source_obj):
     return None
 
 
-def _resolve_pairwise_sources(item, resolver):
+PAIRWISE_MODE = "pairwise"
+PAIRWISE_SOURCE_TYPE = "pairwise"
+PAIRWISE_SIDES = ("source_a", "source_b")
+# The vote on a pair, where a label is expected (agreement, export). No stored
+# label has this id; it is a UUID because label ids are UUIDs in the contract.
+PAIRWISE_CHOICE_LABEL = SimpleNamespace(
+    id=str(uuid.uuid5(uuid.NAMESPACE_URL, "annotation-queue/pairwise-choice")),
+    name="Preferred side",
+    type=PAIRWISE_MODE,
+)
+PAIRWISE_SINGLE_ITEM_ERROR = (
+    "This is a pairwise queue. Add two sources as a pair, not single items."
+)
+PAIRWISE_NO_LABELS_ERROR = "A pairwise queue takes votes on pairs and has no labels."
+PAIRWISE_VOTE_ONLY_ERROR = "This item is a pair. Vote A, B or tie on it."
+
+# What each Postgres source of a pair is loaded with, as the item list and the
+# export load the source of a single item.
+_PAIRWISE_PG_SELECT_RELATED: dict[str, tuple[str, ...]] = {
+    QueueItemSourceType.DATASET_ROW.value: ("dataset",),
+    QueueItemSourceType.PROTOTYPE_RUN.value: (),
+    QueueItemSourceType.CALL_EXECUTION.value: (
+        "test_execution__run_test__organization",
+    ),
+}
+
+
+def is_pairwise_queue(queue) -> bool:
+    return getattr(queue, "mode", None) == PAIRWISE_MODE
+
+
+def pairwise_side_items(item):
+    """The two sources of a pair as unsaved queue items, ``{side: item}``.
+
+    Kept on *item*, so what a page read or decided for a side (its source, its
+    recordings) is found again when that side is shown. ``None`` for a side
+    whose stored reference names no source.
+    """
     from model_hub.models.annotation_queues import QueueItem
 
-    content: dict[str, Any] = {"type": "pairwise"}
-    for side in ("source_a", "source_b"):
+    sides = getattr(item, "_pairwise_side_items", None)
+    if sides is not None:
+        return sides
+    loaded = getattr(getattr(item, "_state", None), "fields_cache", None) or {}
+    sides = {}
+    for side in PAIRWISE_SIDES:
         reference = getattr(item, side) or {}
         source_type = reference.get("source_type")
-        fk = get_fk_field_name(source_type)
-        if not fk or not isinstance(source_type, str) or not reference.get("source_id"):
-            content[side] = {"type": source_type, "deleted": True}
+        fk = get_fk_field_name(source_type) if isinstance(source_type, str) else None
+        if not fk or not reference.get("source_id"):
+            sides[side] = None
             continue
-        source_item = QueueItem(
+        side_item = QueueItem(  # type: ignore[misc]  # fk is set: source_type is a text
             queue_id=item.queue_id,
             organization_id=item.organization_id,
             workspace_id=item.workspace_id,
@@ -2845,8 +2941,118 @@ def _resolve_pairwise_sources(item, resolver):
             project_id=reference.get("project_id"),
             **{f"{fk}_id": reference["source_id"]},
         )
-        content[side] = resolver(source_item)
+        for relation in ("queue", "organization", "workspace"):
+            if relation in loaded:
+                side_item._state.fields_cache[relation] = loaded[relation]
+        sides[side] = side_item
+    item._pairwise_side_items = sides
+    return sides
+
+
+def single_source_items(items):
+    """*items* with every pair replaced by the items of its two sides, so a
+    page reads the sources of a pair together with all others."""
+    expanded, sides = [], []
+    for item in items or ():
+        if getattr(item, "source_type", None) != PAIRWISE_SOURCE_TYPE:
+            expanded.append(item)
+            continue
+        pair = [side for side in pairwise_side_items(item).values() if side is not None]
+        expanded.extend(pair)
+        sides.extend(pair)
+    _load_pairwise_pg_sources(sides)
+    return expanded
+
+
+def _load_pairwise_pg_sources(sides):
+    """Load the Postgres sources of pair sides, one query for each kind. A
+    source that is gone reads as ``None``, as an emptied reference does."""
+    wanted: dict[str, list[Any]] = {}
+    for side in sides:
+        if (
+            side.source_type in _PAIRWISE_PG_SELECT_RELATED
+            and get_fk_field_name(side.source_type) not in side._state.fields_cache
+        ):
+            wanted.setdefault(side.source_type, []).append(side)
+    for source_type, group in wanted.items():
+        fk = get_fk_field_name(source_type)
+        model = get_source_model(source_type)
+        rows = model._base_manager.filter(
+            pk__in={getattr(side, f"{fk}_id") for side in group}
+        ).select_related(*_PAIRWISE_PG_SELECT_RELATED[source_type])
+        found = {str(row.pk): row for row in rows}
+        for side in group:
+            side._state.fields_cache[fk] = found.get(str(getattr(side, f"{fk}_id")))
+
+
+def _side_source_cache(side, ch_cache):
+    """The page cache *side* reads from, or ``None`` (a read of its own) where
+    the page holds a copy of its id from another project: a trace or span id is
+    unique in its project only."""
+    if ch_cache is None or not side.project_id:
+        return ch_cache
+    source = ch_cache.trace_root(side.trace_id) or ch_cache.span(
+        side.observation_span_id
+    )
+    if source is not None and str(source.project_id) != str(side.project_id):
+        return None
+    return ch_cache
+
+
+def _resolve_pairwise_sources(item, resolver):
+    """``resolver`` applied to both sides of a pair, each with its reference."""
+    single_source_items([item])
+    content: dict[str, Any] = {"type": PAIRWISE_SOURCE_TYPE}
+    for side, side_item in pairwise_side_items(item).items():
+        reference = getattr(item, side) or {}
+        source_type = reference.get("source_type")
+        resolved = (
+            resolver(side_item)
+            if side_item is not None
+            else {"type": source_type, "deleted": True}
+        )
+        content[side] = {
+            **resolved,
+            "source_type": source_type,
+            "source_id": reference.get("source_id"),
+        }
     return content
+
+
+def listed_pairwise_preview(item, gate, *, ch_cache, unreadable):
+    """The grid payload of a pair: each side as a list shows a single item of
+    that source, read from the page's cache and served by the page's *gate*."""
+
+    def side_preview(side):
+        error = unreadable.get(str(side.pk))
+        if error is not None:
+            return source_preview_unavailable(side, error)
+        cache = _side_source_cache(side, ch_cache)
+        preview = resolve_source_preview(side, ch_cache=cache)
+        if side.source_type not in _RECORDING_GATED_TYPES:
+            return preview
+        return gate.listed_preview(side, preview, ch_cache=cache)
+
+    return _resolve_pairwise_sources(item, side_preview)
+
+
+class PairwiseVoteScore:
+    """A vote on a pair with the fields an export reads from a score."""
+
+    label_id = PAIRWISE_CHOICE_LABEL.id
+    label = PAIRWISE_CHOICE_LABEL
+    score_source = "human"
+    value_history = None
+
+    def __init__(self, vote):
+        self.id = vote.pk
+        self.queue_item_id = vote.queue_item_id
+        self.value = vote.choice
+        self.notes = vote.comment
+        self.annotator_id = vote.annotator_id
+        self.annotator = vote.annotator
+        self.created_at = vote.created_at
+        self.updated_at = vote.updated_at
 
 
 def resolve_source_preview(item, *, ch_cache=None):
@@ -2856,8 +3062,13 @@ def resolve_source_preview(item, *, ch_cache=None):
     ``ch_cache`` (opt-in :class:`CollectorSourceCache`): when supplied, they read
     from the page-batched map instead of a per-item CH point-read. Single-item
     callers pass ``None`` and keep the per-item read."""
-    if item.source_type == "pairwise":
-        return _resolve_pairwise_sources(item, resolve_source_preview)
+    if item.source_type == PAIRWISE_SOURCE_TYPE:
+        return _resolve_pairwise_sources(
+            item,
+            lambda side: resolve_source_preview(
+                side, ch_cache=_side_source_cache(side, ch_cache)
+            ),
+        )
     try:
         if item.source_type == QueueItemSourceType.DATASET_ROW.value:
             row = item.dataset_row
@@ -3053,6 +3264,12 @@ class SourceRecordingGate:
         preview through. Any other source type is served as it is."""
         from simulate.utils.recording_visibility import without_urls
 
+        if item.source_type == PAIRWISE_SOURCE_TYPE:
+            served = dict(preview)
+            for side, side_item in self._sides(item):
+                if side in served:
+                    served[side] = self.preview(side_item, served[side])
+            return served
         if item.source_type in _RECORDING_GATED_TYPES:
             # Kept only where no serve of it withheld it.
             if item.id in self._kept_items and item.id not in self._withheld_items:
@@ -3062,12 +3279,24 @@ class SourceRecordingGate:
         served = without_urls(preview)
         return served if isinstance(served, dict) else {}
 
+    @staticmethod
+    def _sides(item):
+        """``(side, its item)`` for the sides of a pair that name a source."""
+        return [
+            (side, side_item)
+            for side, side_item in pairwise_side_items(item).items()
+            if side_item is not None
+        ]
+
     def _served_as_it_is(self, item):
         """Whether the text an export serves beside ``item``'s content is
         served as it is: for any source type but a span, a trace or a call,
         and for those only where :meth:`serve` (or :meth:`serve_call`)
         decided to serve its content as it is. An item that was also served
-        withheld is not kept."""
+        withheld is not kept. The text beside a pair quotes both its sides, so
+        it is served as it is only where both of them are."""
+        if item.source_type == PAIRWISE_SOURCE_TYPE:
+            return all(self._served_as_it_is(side) for _, side in self._sides(item))
         if item.source_type not in _RECORDING_GATED_TYPES:
             return True
         return item.id in self._kept_items and item.id not in self._withheld_items
@@ -3088,7 +3317,12 @@ class SourceRecordingGate:
 
         if self._served_as_it_is(item):
             return values
-        urls = self._content_urls.get(item.id, frozenset()) | recording_urls_in(values)
+        read = [item]
+        if item.source_type == PAIRWISE_SOURCE_TYPE:
+            read = [side for _, side in self._sides(item)]
+        urls = recording_urls_in(values).union(
+            *(self._content_urls.get(source.id, ()) for source in read)
+        )
         return _without_quoted_recordings(without_urls(values), frozenset(urls))
 
     def evals(self, item, values):
@@ -3239,7 +3473,7 @@ class SourceRecordingGate:
             trace_evidence_key,
         )
 
-        items = list(items or ())
+        items = single_source_items(items)
         self._prime_calls(items)
         wanted: dict = {}
         row_keys: set = set()
@@ -3699,8 +3933,19 @@ def resolve_source_content(
     shared by its items; without one the item gets a gate of its own. Raises
     :class:`SourceRecordingsUnavailable` where the gate reaches no verdict and
     was not built to withhold."""
-    if item.source_type == "pairwise":
-        return _resolve_pairwise_sources(item, resolve_source_content)
+    if item.source_type == PAIRWISE_SOURCE_TYPE:
+        # One gate for both sides, so the pair's own text (comments, review
+        # notes) is served as its sides are.
+        gate = recording_gate or SourceRecordingGate()
+        return _resolve_pairwise_sources(
+            item,
+            lambda side: resolve_source_content(
+                side,
+                ch_cache=_side_source_cache(side, ch_cache),
+                cell_cache=cell_cache,
+                recording_gate=gate,
+            ),
+        )
     try:
         if item.source_type == QueueItemSourceType.DATASET_ROW.value:
             row = item.dataset_row
@@ -4063,27 +4308,48 @@ def auto_assign_items(queue, items, *, deadline_check=None):
     _assignment_deadline_checkpoint(deadline_check)
 
 
+def _pairwise_agreement_rows(queue):
+    """The votes of a pairwise queue as the answers to one label: A, B or tie."""
+    from model_hub.models.annotation_queues import PairwiseAnnotation
+
+    votes = (
+        PairwiseAnnotation.objects.filter(
+            queue_item__queue=queue, queue_item__deleted=False, deleted=False
+        )
+        .order_by("queue_item_id", "annotator_id", "id")
+        .values_list("queue_item_id", "annotator_id", "choice")
+    )
+    label = PAIRWISE_CHOICE_LABEL
+    return [
+        (item_id, label.id, label.name, label.type, annotator_id, choice)
+        for item_id, annotator_id, choice in votes
+    ]
+
+
 def calculate_agreement(queue):
     """Calculate inter-annotator agreement metrics for a queue."""
     from collections import defaultdict
 
     from model_hub.models.score import Score
 
-    annotations = (
-        Score.objects.filter(queue_item__queue=queue, deleted=False)
-        .select_related("label")
-        # A stable row order keeps disagreement_items (and its first-20 cut)
-        # the same between reads; without it Postgres may reorder the rows.
-        .order_by("queue_item_id", "label_id", "annotator_id", "id")
-        .values_list(
-            "queue_item_id",
-            "label_id",
-            "label__name",
-            "label__type",
-            "annotator_id",
-            "value",
+    if is_pairwise_queue(queue):
+        annotations = _pairwise_agreement_rows(queue)
+    else:
+        annotations = (
+            Score.objects.filter(queue_item__queue=queue, deleted=False)
+            .select_related("label")
+            # A stable row order keeps disagreement_items (and its first-20 cut)
+            # the same between reads; without it Postgres may reorder the rows.
+            .order_by("queue_item_id", "label_id", "annotator_id", "id")
+            .values_list(
+                "queue_item_id",
+                "label_id",
+                "label__name",
+                "label__type",
+                "annotator_id",
+                "value",
+            )
         )
-    )
 
     # Group by (item, label) → list of (annotator, value)
     item_label_map = defaultdict(list)
@@ -4116,6 +4382,7 @@ def calculate_agreement(queue):
             "numeric",
             "star",
             "thumbs_up_down",
+            PAIRWISE_CHOICE_LABEL.type,
         }
         kappa = (
             _cohens_kappa(item_label_map, label_id)
@@ -4988,7 +5255,9 @@ def _finalize_automation_items(rule, created_items):
         auto_assign_items(queue, created_items)
         # Persist the assigned_to ids the helper just stamped on the
         # in-memory objects.
-        QueueItem.objects.bulk_update(created_items, ["assigned_to"])
+        QueueItem.objects.bulk_update(
+            created_items, ["assigned_to"], batch_size=_DEADLINE_BULK_BATCH_SIZE
+        )
     elif queue.auto_assign:
         member_ids = list(
             active_queue_annotators(queue)
@@ -5241,6 +5510,7 @@ def _filter_dataset_cells(cells, filter_type, filter_op, filter_value, column_ty
 
 def _resolve_dataset_rule_ids(rule, filters, dataset_id, cap):
     from model_hub.models.develop_dataset import Cell, Column, Dataset, Row
+    from model_hub.services.dataset_row_state import shown_rows
 
     queue = getattr(rule, "queue", None)
     workspace_id = getattr(queue, "workspace_id", None)
@@ -5260,7 +5530,7 @@ def _resolve_dataset_rule_ids(rule, filters, dataset_id, cap):
             organization=rule.organization,
             deleted=False,
         )
-    rows = Row.objects.filter(dataset=dataset, deleted=False)
+    rows = shown_rows(Row.objects.filter(dataset=dataset, deleted=False))
     columns = {
         str(col.id): col
         for col in Column.objects.filter(dataset=dataset, deleted=False)
@@ -5869,6 +6139,15 @@ def _evaluate_rule_inner(rule, dry_run, user, cap, *, entitlement_cache=None):
             return _automation_actor_refusal(rule)
         return evaluate_action_rule(rule, actor, dry_run=dry_run, cap=cap)
 
+    # Only a rule that fills its queue gets here, and it adds single items.
+    if is_pairwise_queue(rule.queue):
+        return {
+            "matched": 0,
+            "added": 0,
+            "duplicates": 0,
+            "error": PAIRWISE_SINGLE_ITEM_ERROR,
+        }
+
     model = get_source_model(rule.source_type)
     if not model:
         return {
@@ -6301,7 +6580,7 @@ def send_rule_completion_email(
     queue = rule.queue
     queue_id = str(queue.id)
     # This install's UI: a self-hosted one never names app.futureagi.com.
-    queue_url = f"{settings.FRONTEND_BASE_URL}/annotation-queues/{queue_id}"
+    queue_url = f"{settings.FRONTEND_BASE_URL}/dashboard/annotations/queues/{queue_id}"
 
     triggered_by_name = "the rule schedule"
     if triggered_by_user_id:

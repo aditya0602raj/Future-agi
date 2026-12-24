@@ -709,6 +709,55 @@ class TestCreateCallExecutionRecordsActivity:
         await sync_to_async(test_execution.refresh_from_db)()
         assert test_execution.total_calls == result.total_created
 
+    @pytest.mark.django_db(transaction=True)
+    @pytest.mark.asyncio
+    async def test_bounded_run_lists_its_calls_in_the_order_of_the_rows(
+        self, test_execution, scenario
+    ):
+        from simulate.temporal.activities.test_execution import (
+            create_call_execution_records_bounded,
+        )
+        from simulate.temporal.types.activities import CreateCallRecordsInput
+        from tfc.temporal.common.heartbeat import Heartbeater
+
+        dataset_id = scenario.dataset_id
+        await Row.objects.filter(dataset_id=dataset_id).adelete()
+        # Ids that sort differently from the order in which the rows were added.
+        row_ids = [uuid.UUID(int=n) for n in (3, 1, 4, 2)]
+        added = timezone.now()
+        for number, row_id in enumerate(row_ids):
+            await Row.objects.acreate(id=row_id, dataset_id=dataset_id, order=number)
+            await Row.objects.filter(id=row_id).aupdate(
+                created_at=added + timedelta(seconds=number)
+            )
+
+        with (
+            patch("temporalio.activity.info"),
+            patch.object(
+                Heartbeater,
+                "__aenter__",
+                new=AsyncMock(return_value=MagicMock(details=None)),
+            ),
+            patch.object(Heartbeater, "__aexit__", new=AsyncMock(return_value=None)),
+        ):
+            result = await create_call_execution_records_bounded(
+                CreateCallRecordsInput(
+                    test_execution_id=str(test_execution.id),
+                    scenarios=[{"id": str(scenario.id), "row_ids": [], "row_count": 4}],
+                )
+            )
+
+        assert result.error is None
+        # The run table and the CSV export sort the calls this way.
+        calls = CallExecution.objects.filter(test_execution=test_execution)
+        listed = [
+            row_id
+            async for row_id in calls.order_by("-created_at", "-id").values_list(
+                "row_id", flat=True
+            )
+        ]
+        assert listed == row_ids
+
 
 # ============================================================================
 # Activity Integration Tests - finalize_test_execution
@@ -3671,6 +3720,8 @@ class TestVapiCleanupRead:
 
         assert result.success, result.error
         assert result.verified_provider_call_id is None
+        # This version says it checked, so the missing id counts as unverified.
+        assert result.result_id_checked is True
         rehost.assert_not_awaited()
         emit.assert_not_called()
         await call_execution.arefresh_from_db()
@@ -4172,7 +4223,8 @@ class TestVerifiedClientCallData:
                 "startedAt": started,
                 "phoneNumber": {"number": "+15550000002"},
                 "customer": {"number": "+15550000001"},
-                "messages": [{"role": "user", "message": "hello support"}],
+                # Our "user" is the customer's own assistant, there the "bot".
+                "messages": [{"role": "bot", "message": "hello support"}],
             },
             {
                 "id": "b",
@@ -4699,6 +4751,11 @@ class TestRecordingIdentityPerRun:
         with ExitStack() as stack:
             for active in storage.patches():
                 stack.enter_context(active)
+            stack.enter_context(
+                patch(
+                    "simulate.temporal.utils.rehost_admission.require_recording_rehost_admission"
+                )
+            )
             stack.enter_context(
                 patch(
                     "simulate.temporal.utils.async_storage.safe_fetch",
@@ -7416,6 +7473,7 @@ async def test_fetch_and_persist_call_result_noops_for_eval_only_child(
         )
 
     assert result.success is True
+    assert result.result_id_checked is True
     vsm.assert_not_called()
 
     await sync_to_async(call_execution.refresh_from_db)()

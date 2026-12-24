@@ -109,8 +109,16 @@ def test_trace_text_without_a_marker_is_turn_one():
 
 
 def test_messages_are_clipped():
-    turns = transcript.parse_turns("User: " + "x" * 5000)
+    turns = transcript.parse_turns("User: " + "x" * (transcript.TEXT_CHARS + 1000))
     assert len(turns[0]["text"]) == transcript.TEXT_CHARS
+
+
+def test_a_message_the_loaders_kept_whole_is_shown_whole():
+    units = pytest.importorskip("ee.agenthub.insights.units")
+    reply = "The answer goes on. " * 1000
+    assert len(reply) < units.SESSION_CHARS <= transcript.TEXT_CHARS
+    turns = transcript.parse_turns(f"User: Explain it.\nAssistant: {reply}")
+    assert turns[1]["text"] == reply.strip()
 
 
 def test_timeline_statuses():
@@ -407,6 +415,26 @@ def test_e12_a_unit_with_no_text_is_not_found(
 
     assert response.status_code == status.HTTP_404_NOT_FOUND, response.content
     assert "no longer available" in response.content.decode()
+
+
+@pytest.mark.django_db
+def test_e12_a_deleted_unit_shows_nothing_its_reading_recorded(
+    topics_on, auth_client, observe_project, monkeypatch
+):
+    """Between a delete and the removal of its reading (a cascade that is
+    retried) the reading is still stored: none of it is served."""
+    live(observe_project)
+    fact = _reading(observe_project, SID)
+    fact.quotes = [{"quote": "Where is my refund?", "turn": 1}]
+    fact.save(update_fields=["quotes"])
+    _loaded(monkeypatch, {})
+
+    response = read(auth_client, observe_project, SID)
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND, response.content
+    body = response.content.decode()
+    assert "no longer available" in body
+    assert "refund" not in body
 
 
 @pytest.mark.django_db

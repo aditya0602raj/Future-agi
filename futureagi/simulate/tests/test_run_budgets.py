@@ -1767,6 +1767,106 @@ class TestCostSerializersPolicyRBACAndOSS:
             member_client.stop_workspace_injection()
             ws_admin_client.stop_workspace_injection()
 
+    def test_run_policy_api_reads_and_saves_in_dollar_credits(
+        self, auth_client, user, workspace, cloud_billing
+    ):
+        """A row still in $0.01 credits shows the ceiling runs are held to, and a
+        ceiling saved over it is stored in $1.00 credits."""
+        policy = SimulationRunPolicy.no_workspace_objects.create(
+            organization=user.organization,
+            workspace=workspace,
+            max_run_credits=1500,
+            credit_unit_migrated=False,
+            updated_by=user,
+        )
+        shown = auth_client.get("/simulate/api/run-policy/")
+        assert shown.status_code == 200, shown.content
+        assert Decimal(str(shown.json()["max_run_credits"])) == Decimal("15")
+
+        saved = auth_client.put(
+            "/simulate/api/run-policy/", {"max_run_credits": 20}, format="json"
+        )
+        assert saved.status_code == 200, saved.content
+        assert Decimal(str(saved.json()["max_run_credits"])) == Decimal("20")
+        policy.refresh_from_db()
+        assert policy.credit_unit_migrated is True
+        assert harness_usage.workspace_max_run_credits(workspace.id) == Decimal("20")
+
+        reread = auth_client.get("/simulate/api/run-policy/")
+        assert Decimal(str(reread.json()["max_run_credits"])) == Decimal("20")
+
+    def test_limit_from_a_page_that_counts_old_credits_is_refused(
+        self, auth_client, user, workspace, settings, cloud_billing, workflow
+    ):
+        """A browser sends Origin; the current page also names its credit unit."""
+        origin = {"HTTP_ORIGIN": "https://app.example.com"}
+        current = {**origin, "HTTP_X_FI_CREDIT_UNIT": "usd_1"}
+
+        def save(limit, **headers):
+            return auth_client.put(
+                "/simulate/api/run-policy/",
+                {"max_run_credits": limit},
+                format="json",
+                **headers,
+            )
+
+        old_page = save(500, **origin)
+        assert old_page.status_code == 422, old_page.content
+        assert old_page.json()["error"] == "run_limit_page_outdated"
+        assert "Reload the page" in old_page.json()["message"]
+        assert not SimulationRunPolicy.no_workspace_objects.filter(
+            workspace=workspace
+        ).exists()
+
+        # The current page, an API caller, and clearing the limit still work.
+        for limit, headers in ((500, current), (400, {}), (None, origin)):
+            saved = save(limit, **headers)
+            assert saved.status_code == 200, saved.content
+            assert saved.json()["max_run_credits"] == limit
+
+        env = _env_with_scenarios(user, workspace, settings)
+
+        def start(key, body, **headers):
+            return auth_client.post(
+                f"/simulate/api/harness-environments/{env.id}/run/",
+                {"scenario_ids": ["scenario-a"], **body},
+                format="json",
+                HTTP_IDEMPOTENCY_KEY=key,
+                **headers,
+            )
+
+        refused = start("old-page", {"max_credits": 500}, **origin)
+        assert refused.status_code == 422, refused.content
+        assert refused.json()["error"] == "run_limit_page_outdated"
+        started = start("current-page", {"max_credits": 5}, **current)
+        assert started.status_code == 202, started.content
+        assert started.json()["max_credits"] == 5
+        unlimited = start("old-page-no-limit", {}, **origin)
+        assert unlimited.status_code == 202, unlimited.content
+
+    def test_raising_a_limit_from_an_old_page_is_refused(
+        self, auth_client, finished_run, cloud_billing, monkeypatch
+    ):
+        _set_org_check_allowed(monkeypatch, allowed=True)
+        refused = auth_client.post(
+            f"/simulate/test-executions/{finished_run.test_execution_id}/rerun-calls/",
+            {
+                "rerun_type": "call_and_eval",
+                "unfinished_only": True,
+                "max_credits": 500,
+            },
+            format="json",
+            HTTP_ORIGIN="https://app.example.com",
+        )
+        assert refused.status_code == 422, refused.content
+        assert refused.json()["error"] == "run_limit_page_outdated"
+
+    def test_browsers_may_send_the_credit_unit_header(self):
+        from simulate.services.run_limit_unit import CREDIT_UNIT_HEADER
+        from tfc.settings.settings import CORS_ALLOW_HEADERS
+
+        assert CREDIT_UNIT_HEADER.lower() in CORS_ALLOW_HEADERS
+
     def test_oss_refuses_limits_and_reports_billing_off(
         self,
         auth_client,
@@ -2635,7 +2735,7 @@ class TestAuditRegressionsB1ToB10:
         assert preview["cost"]["reason"] == "no_history"
 
     def test_batched_run_cost_summaries_zero_n_plus_one_and_parity(
-        self, user, workspace, settings, cloud_billing
+        self, user, workspace, settings, cloud_billing, monkeypatch
     ):
         """run_cost_summaries uses 0 queries on finalized runs without refusals and
         O(1) batched queries across multiple provisional + limit-stopped runs."""
@@ -2643,6 +2743,16 @@ class TestAuditRegressionsB1ToB10:
         from django.test.utils import CaptureQueriesContext
 
         from simulate.selectors.run_cost import run_cost_summaries, run_cost_summary
+
+        # The plan lookup of the sandbox rates is counted apart: once per
+        # organization, not per run. (cloud_billing leaves out the V2 rate lookup,
+        # which reads the plan for each rate, also once per organization.)
+        plan_reads: list[str] = []
+        monkeypatch.setattr(
+            harness_usage,
+            "_org_uses_v2_pricing",
+            lambda org_id: plan_reads.append(org_id) or True,
+        )
 
         env = _env_with_scenarios(user, workspace, settings)
         keys = list(env.scenario_registrations.values_list("scenario_key", flat=True))
@@ -2712,9 +2822,11 @@ class TestAuditRegressionsB1ToB10:
                 id__in=[r.test_execution_id for r in runs]
             ).select_related("hosted_harness_job")
         )
+        plan_reads.clear()
         with CaptureQueriesContext(connection) as provisional_queries:
             batched_prov = run_cost_summaries(executions)
         assert len(provisional_queries) == 2
+        assert plan_reads == [str(user.organization_id)]
         for ex in executions:
             assert batched_prov[ex.id] == run_cost_summary(ex, ex.hosted_harness_job)
             assert batched_prov[ex.id]["not_started"] == 1
@@ -2926,9 +3038,11 @@ class TestLegacyCentJobCaps:
 
 @pytest.mark.django_db
 class TestPostRunEvalCreditLimit:
-    def test_queue_eval_for_finished_calls_refuses_hosted_run_at_credit_limit(
+    def test_eval_added_to_a_finished_run_at_its_credit_limit_is_queued(
         self, finished_run, user, workspace, cloud_billing
     ):
+        """The limit stops calls. Once they all finished nothing can raise it, so it
+        must not refuse an evaluation added later."""
         from model_hub.models.evals_metric import EvalTemplate
         from simulate.models import SimulateEvalConfig
         from simulate.services.harness_run_evals import queue_eval_for_finished_calls
@@ -2961,90 +3075,9 @@ class TestPostRunEvalCreditLimit:
             mapping={"output": "response"},
         )
 
-        with pytest.raises(HostedHarnessError) as exc_info:
-            queue_eval_for_finished_calls(execution, eval_config, keep_replaced=False)
-        assert exc_info.value.status_code == 409
-        assert exc_info.value.code == "run_limit_reached"
-
-        # Also refused when limit_reached_at is unset but current spend >= max_credits
-        job.limit_reached_at = None
-        job.save(update_fields=["limit_reached_at", "updated_at"])
-        with (
-            patch(
-                "simulate.services.hosted_harness._current_run_spent_credits",
-                return_value=5.0,
-            ),
-            pytest.raises(HostedHarnessError) as exc_spend,
-        ):
-            queue_eval_for_finished_calls(execution, eval_config, keep_replaced=False)
-        assert exc_spend.value.status_code == 409
-        assert exc_spend.value.code == "run_limit_reached"
-
-    def test_queue_eval_for_finished_calls_refuses_native_run_at_credit_limit(
-        self, user, workspace, cloud_billing
-    ):
-        from model_hub.models.evals_metric import EvalTemplate
-        from simulate.models import AgentVersion, SimulateEvalConfig
-        from simulate.services.harness_run_evals import queue_eval_for_finished_calls
-        from simulate.services.harness_usage import NATIVE_RUN_BUDGET_KEY
-
-        agent = AgentDefinition.objects.create(
-            organization=user.organization,
-            workspace=workspace,
-            agent_name="Native Budget Agent",
-            agent_type=AgentDefinition.AgentTypeChoices.VOICE,
-            contact_number="+15550001234",
-            inbound=True,
-            description="Native Budget Agent",
-            languages=["en"],
-        )
-        version = AgentVersion.objects.create(
-            agent_definition=agent,
-            organization=user.organization,
-            workspace=workspace,
-            version_number=1,
-            status=AgentVersion.StatusChoices.ACTIVE,
-            description="v1",
-            configuration_snapshot={
-                "agent_type": AgentDefinition.AgentTypeChoices.VOICE,
-                "contact_number": "+15550001234",
-                "inbound": True,
-            },
-        )
-        run_test = RunTest.objects.create(
-            organization=user.organization,
-            workspace=workspace,
-            name="Native Budget Test",
-            agent_definition=agent,
-            agent_version=version,
-        )
-        execution = TestExecution.no_workspace_objects.create(
-            run_test=run_test,
-            agent_definition=agent,
-            agent_version=version,
-            status=TestExecution.ExecutionStatus.COMPLETED,
-            execution_metadata={
-                NATIVE_RUN_BUDGET_KEY: {
-                    "max_credits": 3,
-                    "limit_reached_at": timezone.now().isoformat(),
-                }
-            },
-        )
-        eval_template = EvalTemplate.objects.create(
-            name="native-post-run-check",
-            organization=user.organization,
-            workspace=workspace,
-            config={"output": "Pass/Fail"},
-        )
-        eval_config = SimulateEvalConfig.objects.create(
-            run_test=run_test,
-            eval_template=eval_template,
-            name="native-post-run-check",
-            config={"eval_name": "native-post-run-check"},
-            mapping={"output": "response"},
+        counts = queue_eval_for_finished_calls(
+            execution, eval_config, keep_replaced=False
         )
 
-        with pytest.raises(HostedHarnessError) as exc_info:
-            queue_eval_for_finished_calls(execution, eval_config, keep_replaced=False)
-        assert exc_info.value.status_code == 409
-        assert exc_info.value.code == "run_limit_reached"
+        assert counts["completed_calls"] == 2
+        assert counts["queued"] == 2

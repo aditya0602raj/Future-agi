@@ -33,9 +33,6 @@ import (
 	ratelimitplugin "github.com/futureagi/agentcc-gateway/internal/plugins/ratelimit"
 	"github.com/futureagi/agentcc-gateway/internal/privacy"
 	"github.com/futureagi/agentcc-gateway/internal/providers"
-	"github.com/futureagi/agentcc-gateway/internal/providers/anthropic"
-	"github.com/futureagi/agentcc-gateway/internal/providers/bedrock"
-	"github.com/futureagi/agentcc-gateway/internal/providers/cohere"
 	"github.com/futureagi/agentcc-gateway/internal/responses"
 	"github.com/futureagi/agentcc-gateway/internal/routing"
 	"github.com/futureagi/agentcc-gateway/internal/routing/affinity"
@@ -212,7 +209,9 @@ func orgModelMatches(registeredModel, requestedModel, providerID string) bool {
 }
 
 // applyCacheHeaders copies the cache request headers into the metadata the
-// cache plugin reads. Every route that runs the cache plugin calls it.
+// cache plugin reads. Every route that runs the cache plugin calls it. The
+// edge worker and async markers are named in the reserved edge_cache family,
+// so a caller's own edge_region or async_request stays its dimension.
 func applyCacheHeaders(rc *models.RequestContext, r *http.Request) {
 	if v := r.Header.Get("x-agentcc-cache-ttl"); v != "" {
 		rc.Metadata["cache_ttl"] = v
@@ -227,13 +226,13 @@ func applyCacheHeaders(rc *models.RequestContext, r *http.Request) {
 		rc.Metadata["cache_control"] = v
 	}
 	if v := r.Header.Get("x-agentcc-edge-region"); v != "" {
-		rc.Metadata["edge_region"] = v
+		rc.Metadata["edge_cache_region"] = v
 	}
 	if v := r.Header.Get(edge.WorkerVersionHeader); v != "" {
-		rc.Metadata["edge_worker_version"] = v
+		rc.Metadata["edge_cache_worker_version"] = v
 	}
 	if r.Header.Get("x-agentcc-async") == "true" {
-		rc.Metadata["async_request"] = "true"
+		rc.Metadata["edge_cache_async"] = "true"
 		return
 	}
 	if r.Header.Get(edge.WorkerVersionHeader) == edge.WorkerVersion {
@@ -1374,25 +1373,33 @@ func (h *Handlers) servingProvider(rc *models.RequestContext) (providers.Provide
 // resolveTimeout holds it at server.max_request_timeout; an async job runs to
 // it (AsyncMiddleware).
 func (h *Handlers) requestTimeout(rc *models.RequestContext, r *http.Request) time.Duration {
-	if d, ok := middleware.RequestTimeoutHeader(r); ok {
-		return d
+	own, ok := h.orgModelTimeout(rc, r)
+	if !ok {
+		own = h.nodeModelTimeout(rc.Model)
 	}
-	if d, ok := h.orgModelTimeout(rc, r); ok {
-		return d
-	}
-	return h.nodeModelTimeout(rc.Model)
+	return headerTimeoutOr(r, own)
 }
 
 // requestTimeoutFor is requestTimeout under orgCfg, the org config the
 // request is routed by: the effective one on chat.
 func (h *Handlers) requestTimeoutFor(rc *models.RequestContext, r *http.Request, orgCfg *tenant.OrgConfig) time.Duration {
-	if d, ok := middleware.RequestTimeoutHeader(r); ok {
+	own, ok := orgModelTimeoutFor(orgCfg, rc.Model)
+	if !ok {
+		own = h.nodeModelTimeout(rc.Model)
+	}
+	return headerTimeoutOr(r, own)
+}
+
+// headerTimeoutOr is the request's timeout header, else own, the gateway's
+// timeout for the request. It records own on the request either way, so a call
+// the header ends can be told from one the gateway would have ended by then
+// (models.EndedByCaller).
+func headerTimeoutOr(r *http.Request, own time.Duration) time.Duration {
+	models.SetGatewayTimeout(r.Context(), own)
+	if d, asked := middleware.RequestTimeoutHeader(r); asked {
 		return d
 	}
-	if d, ok := orgModelTimeoutFor(orgCfg, rc.Model); ok {
-		return d
-	}
-	return h.nodeModelTimeout(rc.Model)
+	return own
 }
 
 // resolveTimeout returns the effective timeout for a request under the
@@ -1628,12 +1635,6 @@ func (h *Handlers) ChatCompletion(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.enforceQualifiedModelAccess(w, ctx, rc, orgCfg, callerModel) {
-		return
-	}
-	// After the managed allowlist, so a managed request keeps its
-	// unsupported_field_for_managed refusal naming n.
-	if req.N != nil && *req.N > 1 && h.providerRejectsMultipleChoices(rc, provider) {
-		h.failChat(w, rc, h.routeRefusal(ctx, rc, errMultipleChoicesUnsupported(rc.Provider)))
 		return
 	}
 	if apiErr := capbudget.QualifyCapChat(rc, h.Deps().Prices, int(math.Round(h.managedMarkupPercent*100)), 4096); apiErr != nil {
@@ -1873,12 +1874,24 @@ func (h *Handlers) resolveProviderFor(ctx context.Context, rc *models.RequestCon
 			(errors.As(primaryErr, &primaryAPIErr) && primaryAPIErr.Status == http.StatusNotFound && requestFallbackErr(rc, orgCfg, primaryErr))
 		if rc.Request != nil && allowOrgFallback {
 			orgID := rc.Metadata["org_id"]
+			if orgErr != nil {
+				// The request was routed to the org's own provider, which could
+				// not be built, so it is billed on the org's own key: its
+				// fallback plan is held to that mode (MIXED-HOP-GUARD-1), as
+				// every other hop is. A model no provider serves has no mode.
+				setChainMode(rc, models.CredentialBYOK)
+			}
 			refusedProviders := make(map[string]bool)
 			for _, fbModel := range h.effectiveFallbackPlan(rc, provisionalFallbackRoute(rc, model)) {
 				for ctx.Err() == nil {
 					before := saveHopRouting(rc)
 					fbP, fbProviderID, upstreamModel, routed, ok := h.resolveFallbackProviderWithExclusion(ctx, orgID, orgCfg, rc, fbModel, refusedProviders)
 					if !ok || refusedProviders[fbProviderID] {
+						before.restore(rc)
+						break
+					}
+					if reason := h.mixedBillingRefusal(rc, credentialType(rc)); reason != "" {
+						h.recordCrossModeSkip(rc, fallbackKind(rc), reason, fbProviderID, upstreamModel)
 						before.restore(rc)
 						break
 					}
@@ -2288,50 +2301,4 @@ func NotImplemented(w http.ResponseWriter, r *http.Request) {
 		Code:    "not_implemented",
 		Message: "This endpoint is not available in this release",
 	})
-}
-
-// multipleChoicesHosts are the base_url hosts of OpenAI-format upstreams
-// known to ignore or reject chat completions n > 1.
-var multipleChoicesHosts = []string{"openrouter.ai", "api.groq.com", "api.deepseek.com", "api.perplexity.ai"}
-
-// multipleChoicesTypes are the provider types (config `type`) of those
-// upstreams, for one whose base_url points elsewhere (a proxy or a test).
-var multipleChoicesTypes = map[string]bool{"openrouter": true, "groq": true, "deepseek": true, "perplexity": true}
-
-// providerRejectsMultipleChoices reports whether the routed provider is known
-// to ignore chat completions n > 1 and return a single choice. It decides by
-// the provider's adapter, type and upstream host, never by the name the
-// provider was configured under.
-func (h *Handlers) providerRejectsMultipleChoices(rc *models.RequestContext, provider providers.Provider) bool {
-	switch provider.(type) {
-	case *anthropic.Provider, *bedrock.Provider, *cohere.Provider:
-		return true
-	}
-	if o, ok := provider.(interface{ UsesOpenRouter() bool }); ok && o.UsesOpenRouter() {
-		return true
-	}
-	if h.registry != nil && h.openRouterTarget(rc, provider) {
-		return true
-	}
-	if t, ok := provider.(interface{ ConfiguredType() string }); ok &&
-		multipleChoicesTypes[strings.ToLower(strings.TrimSpace(t.ConfiguredType()))] {
-		return true
-	}
-	if hoster, ok := provider.(interface{ BaseURLHost() string }); ok {
-		host := strings.ToLower(hoster.BaseURLHost())
-		for _, known := range multipleChoicesHosts {
-			if host == known || strings.HasSuffix(host, "."+known) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// errMultipleChoicesUnsupported is the 400 for n > 1 on such a provider.
-func errMultipleChoicesUnsupported(providerID string) *models.APIError {
-	apiErr := models.ErrBadRequest("unsupported_parameter", fmt.Sprintf("provider %q does not support n > 1", providerID))
-	param := "n"
-	apiErr.Param = &param
-	return apiErr
 }

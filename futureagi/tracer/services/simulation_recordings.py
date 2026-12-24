@@ -1003,6 +1003,13 @@ class TraceEvidenceUnavailable(RuntimeError):
     """
 
 
+class TraceEvidenceLaneDeclined(TraceEvidenceUnavailable):
+    """No evidence read was sent: the client's server keeps its own read-only
+    mode, which drops the statement's caps. A standing lane setting, not a
+    transient failure, so a retry would be refused the same way.
+    """
+
+
 @dataclass(frozen=True)
 class TraceEvidence:
     """What the evidence read decided for each trace of its scope.
@@ -1165,11 +1172,12 @@ def _holds_settings_clause(sql: str) -> bool:
 
 
 def _require_own_settings_honoured(client: Any) -> None:
-    """Raise ``TraceEvidenceUnavailable`` where ``client`` keeps its server's
-    read-only mode, which drops a statement's own settings."""
+    """Raise ``TraceEvidenceLaneDeclined`` (a ``TraceEvidenceUnavailable``)
+    where ``client`` keeps its server's read-only mode, which drops a
+    statement's own settings."""
     if getattr(client, "server_enforced_readonly", False):
         logger.warning("trace_evidence_read_lane_declined")
-        raise TraceEvidenceUnavailable("evidence caps need a client that sends them")
+        raise TraceEvidenceLaneDeclined("evidence caps need a client that sends them")
 
 
 def evidence_execute(
@@ -2962,6 +2970,55 @@ def withhold_trace_headers(
     )
     for row, row_attributes, key in zip(rows, attributes, keys, strict=True):
         gate.payload(row, row_attributes, key)
+
+
+def trace_header_is_withheld(
+    organization,
+    header: Mapping[str, Any],
+    execute: EvidenceExecute,
+    memo: dict | None = None,
+    *,
+    deadline: ReadDeadline,
+) -> bool:
+    """Return True when a single trace row ``header`` is known to be withheld
+    under the same evidence and metadata rules as ``withhold_trace_headers``.
+
+    A write uses this to leave URLs out of the stored row, which cannot be
+    undone, so a trace the read set aside with no verdict (``strict``) is
+    decided by the row's own metadata alone. Every read still serves such a
+    trace in strict mode.
+    """
+    row = dict(header)
+    key = (
+        (_key_text(row["project"]), _key_text(row["id"]))
+        if row.get("project") and row.get("id")
+        else None
+    )
+    metadata = [row.get("metadata")]
+    attributes: list[dict] = [{}]
+    trace_keys = [key] if key is not None else []
+    evidence: TraceEvidence | None = None
+    if trace_keys and (
+        spans_may_link_a_call(
+            organization, list(zip(attributes, metadata, strict=True)), memo
+        )
+        or read_resource_marked_traces(trace_keys, execute=execute, deadline=deadline)
+    ):
+        evidence = read_trace_evidence(
+            trace_keys, execute=execute, deadline=deadline, missing="strict"
+        )
+    gate = TracePageRecordingGate(
+        organization,
+        attributes,
+        [key],
+        span_metadata=metadata,
+        evidence=evidence,
+        memo=memo,
+    )
+    no_verdict = evidence is not None and key in evidence.strict
+    if gate.withholds_trace(key) and not no_verdict:
+        return True
+    return gate._gate.withholds(attributes[0], metadata=metadata[0])
 
 
 def trace_row_metadata(trace_id, project_id) -> Any:

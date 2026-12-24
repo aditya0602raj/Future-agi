@@ -438,8 +438,11 @@ services:
     image: futureagi/frontend:${FRONTEND_VERSION:-v1.68.1}
     # x-release-please-end
     ports:
-      - "${FI_UI_BIND:-127.0.0.1}:${FRONTEND_PORT:-3000}:8080"
+      - "${FI_UI_BIND-127.0.0.1}:${FRONTEND_PORT:-3000}:8080"
     environment:
+      # The container port published above. UI images v1.60 to v1.68, which a
+      # FRONTEND_VERSION in .env can still select, listen on 80 without it.
+      FRONTEND_HTTP_PORT: "8080"
       # The API as browsers reach it: the backend's published port unless set.
       # Override per deployment (e.g. https://api.example.com for split-domain).
       VITE_HOST_API: ${VITE_HOST_API:-http://localhost:${BACKEND_PORT:-8000}}
@@ -749,7 +752,7 @@ services:
     image: futureagi/agentcc-gateway:${AGENTCC_GATEWAY_VERSION:-v1.68.1}
     # x-release-please-end
     ports:
-      - "${FI_GATEWAY_BIND:-127.0.0.1}:${AGENTCC_GATEWAY_PORT:-8090}:8080"
+      - "${FI_GATEWAY_BIND-127.0.0.1}:${AGENTCC_GATEWAY_PORT:-8090}:8080"
     env_file:
       - path: .env
         required: false
@@ -843,6 +846,7 @@ services:
     environment:
       # The backends send it (x-backend-env); without it every run is refused.
       CODE_EXECUTOR_API_TOKEN: ${CODE_EXECUTOR_API_TOKEN:-}
+      CODE_EXECUTOR_ALLOW_NETWORK: ${CODE_EXECUTOR_ALLOW_NETWORK:-}
       CODE_EXECUTOR_EGRESS_PORTS: ${CODE_EXECUTOR_EGRESS_PORTS:-80,443}
       CODE_EXECUTOR_INTERNAL_CIDRS: ${CODE_EXECUTOR_INTERNAL_CIDRS:-}
       CODE_EVAL_EXTRA_MODULES: ${CODE_EVAL_EXTRA_MODULES:-}

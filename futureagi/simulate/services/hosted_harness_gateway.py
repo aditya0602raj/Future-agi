@@ -130,6 +130,7 @@ from simulate.services.hosted_harness import (
     LaunchStopped,
     NothingToLaunch,
     activate_attempt_capability,
+    attempt_displaced,
     authored_contract_data,
     build_lost,
     claim_dispatch,
@@ -1063,6 +1064,14 @@ def _lock_job_and_attempt(attempt: HostedHarnessAttempt) -> HostedHarnessAttempt
     return current
 
 
+def _publication_job(attempt: HostedHarnessAttempt) -> HostedHarnessJob | None:
+    """Return the job a poll can publish to in the caller's transaction."""
+    job: HostedHarnessJob = (
+        HostedHarnessJob.no_workspace_objects.select_for_update().get(pk=attempt.job_id)
+    )
+    return None if attempt_displaced(attempt, job) else job
+
+
 def _superseded(attempt: HostedHarnessAttempt) -> bool:
     """Whether a later attempt of the job has replaced ``attempt``: it was marked
     superseded, or the job's current attempt number has moved past it. Read under the
@@ -1992,12 +2001,11 @@ def platform_model_gateway(for_sandbox: bool = False) -> tuple[str, str]:
     """The sandbox-reachable AgentCC URL and the platform-owned gateway key.
 
     ``for_sandbox``: requires ``AGENTCC_HARNESS_API_KEY`` to be configured, never
-    falling back to the platform-wide ``AGENTCC_INTERNAL_API_KEY``. Sandbox launches
-    attempt to replace this shared harness key with a per-run scoped ephemeral gateway
-    key (falling back to a per-run ``reading_model_credentials`` token on non-calling
-    paths, or failing closed with HTTP 503 on calling paths when per-run keys are
-    required: ``AGENTCC_REQUIRE_EPHEMERAL_SANDBOX_KEY``, which defaults to on for
-    Future AGI Cloud and off for self-hosted installs).
+    falling back to the platform-wide ``AGENTCC_INTERNAL_API_KEY``. Where per-run keys
+    are in use (``per_run_keys_configured``), sandbox launches replace this shared
+    harness key with a per-run scoped ephemeral gateway key (falling back to a per-run
+    ``reading_model_credentials`` token on non-calling paths, or failing closed with
+    HTTP 503 when per-run keys are required: ``_ephemeral_keys_required``).
     """
     url = str(
         os.environ.get("ALK_HOSTED_AGENTCC_BASE_URL")
@@ -2142,7 +2150,7 @@ def _require_ephemeral_sandbox_key(
     Calls ``_mint_ephemeral_sandbox_key`` whenever ``simulator_env`` carries a
     gateway key. When issuance returns ``None``, fails closed with HTTP 503
     (``sandbox_ephemeral_key_unavailable``) only if per-run keys are required
-    (``_ephemeral_keys_required``: on by default for Future AGI Cloud); otherwise
+    (``_ephemeral_keys_required``: on for Future AGI Cloud once configured); otherwise
     keeps the configured ``AGENTCC_HARNESS_API_KEY`` fallback in ``simulator_env``.
     """
     has_gateway_key = bool(
@@ -2185,9 +2193,14 @@ def _require_scoped_model_sandbox_env(
     endpoint_base_url: str | None = None,
 ) -> tuple[dict[str, str], str | None, str | None]:
     """Ensure a reading, authoring, reviewed-build, or chat sandbox never receives
-    the shared platform harness gateway key.
+    the shared platform harness gateway key where per-run keys are in use.
 
-    Tries ``_mint_ephemeral_sandbox_key`` first (issuing a platform-owned
+    Future AGI Cloud with no per-run key setting (``per_run_keys_configured``)
+    keeps the harness key here, as on its calling launches. The run token is no
+    stand-in for it: its small spend cap and lifetime are sized for one reading,
+    and its endpoint accepts no authoring key.
+
+    Otherwise tries ``_mint_ephemeral_sandbox_key`` first (issuing a platform-owned
     per-run key with customer organization/workspace attribution); if that
     returns ``None`` (for example when gateway admin credentials or the
     platform org are unavailable or key issuance fails), switches the sandbox
@@ -2199,7 +2212,9 @@ def _require_scoped_model_sandbox_env(
         str(simulator_env.get("AGENTCC_API_KEY") or "").strip()
         or str(simulator_env.get("ALK_CLAUDE_GATEWAY_API_KEY") or "").strip()
     )
-    if not has_gateway_key:
+    from simulate.services.sandbox_ephemeral_key import per_run_keys_configured
+
+    if not has_gateway_key or not per_run_keys_configured():
         return simulator_env, None, None
     updated, minted_key_id = _mint_ephemeral_sandbox_key(
         simulator_env,
@@ -2600,7 +2615,6 @@ _SOURCE_SCAN_SKIP_DIRS = (
     "/.next/",
     "/.nuxt/",
     "/__pycache__/",
-    "/target/",
     "/.tox/",
     "/.pytest_cache/",
     "/.mypy_cache/",
@@ -4635,8 +4649,34 @@ class _BoundedWriteStream:
         return self.written
 
 
+def _fetched_ref_kind(checkout: Path, ref: str, pinned_commit: str) -> str:
+    if pinned_commit:
+        return "commit"
+    if ref == "HEAD":
+        return "branch"
+    # FETCH_HEAD describes the ref selected by this fetch, even for a short
+    # name. Ignore any additional tags fetched as not-for-merge.
+    fetch_head = checkout / ".git" / "FETCH_HEAD"
+    if not fetch_head.exists():
+        return "revision"
+    with fetch_head.open("rb") as fetched:
+        for line in fetched:
+            fields = line.split(b"\t", 2)
+            if len(fields) == 3 and not fields[1]:
+                if fields[2].startswith(b"branch '"):
+                    return "branch"
+                if fields[2].startswith(b"tag '"):
+                    return "tag"
+                break
+    return "revision"
+
+
 def _build_bounded_checkout_archive(
-    checkout: Path, *, max_bytes: int, temp_dir: str
+    checkout: Path,
+    *,
+    max_bytes: int,
+    temp_dir: str,
+    source_ref_kind: str = "",
 ) -> tuple[bytes, TreeSize]:
     """Compress a checkout directory into a spooled temp file, aborting at max_bytes."""
     spool_limit = min(8 * 1024 * 1024, max_bytes) if max_bytes > 0 else 0
@@ -4644,14 +4684,21 @@ def _build_bounded_checkout_archive(
         bounded = _BoundedWriteStream(spool, max_bytes=max_bytes)
         try:
             with tarfile.open(fileobj=cast(IO[bytes], bounded), mode="w:gz") as tar:
-                tar.add(checkout, arcname="source", recursive=True)
+                tar.add(
+                    checkout,
+                    arcname="source",
+                    recursive=True,
+                    filter=lambda entry: None if entry.name == "source/.git" else entry,
+                )
                 counts = TreeSize.from_members(tar.getmembers(), stop_at_limit=False)
         except _ArchiveSizeLimitExceeded as exc:
+            details = {"source_ref_kind": source_ref_kind} if source_ref_kind else None
             raise HostedHarnessError(
                 "source_archive_too_large",
                 "The GitHub repository exceeds the hosted source size limit."
                 " Upload only the agent's folder as an archive.",
                 status_code=413,
+                details=details,
             ) from exc
         spool.seek(0)
         return spool.read(), counts
@@ -4743,10 +4790,13 @@ def acquire_source_archive(
                 "resolved checkout does not match commit_sha",
                 status_code=409,
             )
-        shutil.rmtree(checkout / ".git", ignore_errors=True)
+        source_ref_kind = _fetched_ref_kind(checkout, ref, pinned_commit)
         max_bytes = getattr(settings, "ALK_HOSTED_SOURCE_MAX_BYTES", 256 * 1024 * 1024)
         body, counts = _build_bounded_checkout_archive(
-            checkout, max_bytes=max_bytes, temp_dir=temp
+            checkout,
+            max_bytes=max_bytes,
+            temp_dir=temp,
+            source_ref_kind=source_ref_kind,
         )
         keep_size(
             checkout_size_key(
@@ -12342,22 +12392,27 @@ class HostedHarnessGateway:
                 body = read_archive_bytes(
                     sandbox, "/tmp/authoring-rerun.tar.gz", timeout=300
                 )
-                freeze_authoring_archive(
-                    job,
-                    body,
-                    extending=bool(metadata.get("scenario_extend")),
-                    proved_since=getattr(attempt, "created_at", None),
-                )
-                if evidence:
-                    _note_frozen_evidence(job, evidence)
-                if (
-                    resumed_build_freeze
-                    or metadata.get("resume_point") == "checks"
-                    or metadata.get(_AUTHORING_UNCERTIFIED_KEY)
-                ):
-                    _clear_resume_point(job)
-                job.refresh_from_db()
-                store_build_contract(job, archive=body)
+                with transaction.atomic():
+                    locked = _publication_job(attempt)
+                    if locked is None:
+                        return changed
+                    freeze_authoring_archive(
+                        locked,
+                        body,
+                        extending=bool(metadata.get("scenario_extend")),
+                        proved_since=getattr(attempt, "created_at", None),
+                    )
+                    if evidence:
+                        _note_frozen_evidence(locked, evidence)
+                    if (
+                        resumed_build_freeze
+                        or metadata.get("resume_point") == "checks"
+                        or metadata.get(_AUTHORING_UNCERTIFIED_KEY)
+                    ):
+                        _clear_resume_point(locked)
+                    locked.refresh_from_db()
+                    store_build_contract(locked, archive=body)
+                job = locked
                 changed = True
             except Exception:  # noqa: BLE001 - retry on the next poll; do not abort calls
                 logger.exception(
@@ -12365,7 +12420,11 @@ class HostedHarnessGateway:
                     job.id,
                     attempt.id,
                 )
-                _note_freeze_failure(job, attempt_number)
+                with transaction.atomic():
+                    locked = _publication_job(attempt)
+                    if locked is None:
+                        return changed
+                    _note_freeze_failure(locked, attempt_number)
                 job.refresh_from_db()
         indexed_scenarios: list[dict[str, Any]] | None = (
             scenarios if isinstance(scenarios, list) and not scenarios else None
@@ -12375,8 +12434,11 @@ class HostedHarnessGateway:
 
             try:
                 with transaction.atomic():
+                    locked = _publication_job(attempt)
+                    if locked is None:
+                        return changed
                     index_scenarios(
-                        job,
+                        locked,
                         scenarios,
                         prune=authoring_complete
                         or isinstance(invariants, dict)
@@ -12443,48 +12505,55 @@ class HostedHarnessGateway:
         )
         if not outputs:
             return changed
-        previous_stage = job.current_stage
-        previous_outputs = job.stage_outputs
-        # Once the guest event channel advances into runtime stages it is authoritative.
-        if job.current_stage in {
-            "queued",
-            "admitted",
-            "acquiring_source",
-            "understanding_agent",
-            "capturing_site",
-            "classifying_site",
-            "compiling_replay",
-            "generating_environment",
-            "generating_scenarios",
-        }:
-            job.current_stage = stage
-        # Authoring archives use per-scenario files rather than a top-level
-        # scenarios.json.  ``freeze_authoring_archive`` has already materialized
-        # that snapshot, so a later heartbeat must enrich the visible stages
-        # instead of deleting stages whose source file is not present here.
-        merged = {
-            item.get("kind"): item
-            for item in (job.stage_outputs or [])
-            if isinstance(item, dict) and item.get("kind")
-        }
-        merged.update({item["kind"]: item for item in outputs})
-        order = {"contract": 0, "environment": 1, "scenarios": 2}
-        job.stage_outputs = sorted(
-            merged.values(), key=lambda item: order.get(item.get("kind"), 99)
-        )
-        # This runs on every poll tick and re-reads the same files, so the common
-        # case is that nothing moved. Skip the DB save when nothing changed.
-        if job.current_stage != previous_stage or job.stage_outputs != previous_outputs:
-            job.content_updated_at = timezone.now()
-            job.save(
-                update_fields=[
-                    "current_stage",
-                    "stage_outputs",
-                    "content_updated_at",
-                    "updated_at",
-                ]
+        with transaction.atomic():
+            locked = _publication_job(attempt)
+            if locked is None:
+                return changed
+            previous_stage = locked.current_stage
+            previous_outputs = locked.stage_outputs
+            # Once the guest event channel advances into runtime stages it is authoritative.
+            if locked.current_stage in {
+                "queued",
+                "admitted",
+                "acquiring_source",
+                "understanding_agent",
+                "capturing_site",
+                "classifying_site",
+                "compiling_replay",
+                "generating_environment",
+                "generating_scenarios",
+            }:
+                locked.current_stage = stage
+            # Authoring archives use per-scenario files rather than a top-level
+            # scenarios.json.  ``freeze_authoring_archive`` has already materialized
+            # that snapshot, so a later heartbeat must enrich the visible stages
+            # instead of deleting stages whose source file is not present here.
+            merged = {
+                item.get("kind"): item
+                for item in (locked.stage_outputs or [])
+                if isinstance(item, dict) and item.get("kind")
+            }
+            merged.update({item["kind"]: item for item in outputs})
+            order = {"contract": 0, "environment": 1, "scenarios": 2}
+            locked.stage_outputs = sorted(
+                merged.values(), key=lambda item: order.get(item.get("kind"), 99)
             )
-            changed = True
+            # This runs on every poll tick and re-reads the same files, so the common
+            # case is that nothing moved. Skip the DB save when nothing changed.
+            if (
+                locked.current_stage != previous_stage
+                or locked.stage_outputs != previous_outputs
+            ):
+                locked.content_updated_at = timezone.now()
+                locked.save(
+                    update_fields=[
+                        "current_stage",
+                        "stage_outputs",
+                        "content_updated_at",
+                        "updated_at",
+                    ]
+                )
+                changed = True
         return changed
 
     @staticmethod

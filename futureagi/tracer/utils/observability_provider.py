@@ -29,6 +29,10 @@ from tracer.services.observability_providers import (
     RetellCursorRejected,
     VapiConfigurationError,
 )
+from tracer.services.simulation_recordings import (
+    RecordingLookupUnavailable,
+    recording_lookups,
+)
 from tracer.services.simulation_visibility import (
     RESOURCE_MARK_KEY,
     SIMULATION_MARK_KEY,
@@ -976,6 +980,13 @@ def _poll_retell_provider(
                     error_type=type(exc).__name__,
                 )
                 o = StoreOutcome(0, 0, 1)
+            except RecordingLookupUnavailable:
+                # Whether this call's run keeps recordings is unknown. Nothing of
+                # it was exported, so it is retried the same way.
+                logger.warning(
+                    "provider_recording_lookup_failed", provider_id=str(provider_id)
+                )
+                o = StoreOutcome(0, 0, 1)
             counts[0] += o.stored
             counts[1] += o.malformed
             counts[2] += o.export_failed
@@ -1570,6 +1581,55 @@ def _provider_collector_trace_id(
     )
 
 
+# The collector stores these two as a pulled call's ``service_name`` and
+# ``observation_type``, which follow the project in the ``spans`` sort key.
+_PROVIDER_SERVICE_NAME = "fi-provider"
+_PROVIDER_OBSERVATION_TYPE = "conversation"
+# Trace ids bound to one read of the calls an earlier poll stored.
+_STORED_CALLS_CHUNK = 500
+
+
+def _stored_call_changes(
+    project, provider: str, call_ids: list[str]
+) -> tuple[set[str], dict[str, list[str]]]:
+    """What people did to the traces of calls that an earlier poll stored.
+
+    A call keeps one trace id on every poll, and each export outranks the rows
+    already stored for it. So a call whose trace was deleted must not be sent
+    again, and the tags saved on a trace must be sent along with it, because
+    the collector writes the trace row whole. Returns the call ids whose trace
+    is deleted, and the saved tag names by call id.
+
+    A read that fails raises: the run then counts as failed and fetches the
+    same calls again later, instead of bringing a deleted trace back.
+    """
+    from tracer.services import trace_tags
+    from tracer.services.clickhouse.v2 import collector_tombstones
+
+    if not call_ids or not collector_tombstones.clickhouse_reads_enabled():
+        return set(), {}
+    calls = {
+        str(_provider_collector_trace_id(project.id, provider, call_id)): call_id
+        for call_id in call_ids
+    }
+    trace_ids = list(calls)
+    deleted: set[str] = set()
+    tags: dict[str, list[str]] = {}
+    for start in range(0, len(trace_ids), _STORED_CALLS_CHUNK):
+        chunk = trace_ids[start : start + _STORED_CALLS_CHUNK]
+        gone = collector_tombstones.deleted_trace_ids(
+            project.id,
+            chunk,
+            observation_type=_PROVIDER_OBSERVATION_TYPE,
+            service_name=_PROVIDER_SERVICE_NAME,
+        )
+        deleted.update(calls[trace_id] for trace_id in gone)
+        kept = [trace_id for trace_id in chunk if trace_id not in gone]
+        saved = trace_tags.collector_trace_tag_names(project.id, kept)
+        tags.update({calls[trace_id]: names for trace_id, names in saved.items()})
+    return deleted, tags
+
+
 def _to_epoch_ns(value) -> int | None:
     """Coerce a datetime / epoch-seconds / epoch-ns value to epoch nanoseconds."""
     if value is None:
@@ -1688,7 +1748,7 @@ def _export_provider_call_to_collector(
                 project_type=project.trace_type,
                 organization_id=organization_id,
                 workspace_id=workspace_id,
-                service_name="fi-provider",
+                service_name=_PROVIDER_SERVICE_NAME,
                 workspace_key=True,
                 resource_attributes=resource_attributes,
             )
@@ -1698,7 +1758,7 @@ def _export_provider_call_to_collector(
             project_type=project.trace_type,
             organization_id=organization_id,
             workspace_id=workspace_id,
-            service_name="fi-provider",
+            service_name=_PROVIDER_SERVICE_NAME,
             workspace_key=True,
         )
         # collectTrace is sole `traces` writer (derives it from this root span); no app-side mirror, a second row would never merge.
@@ -2239,6 +2299,56 @@ def _lookup_simulated_call_executions(project, logs: list) -> dict[str, str]:
         return {}
 
 
+def _pulled_simulation_keeps_recordings(
+    matched_call_exec_id: Any,
+    organization_id: str | None,
+    memo: dict[Any, Any] | None = None,
+) -> bool:
+    """Whether a pulled simulation call is stored with its recordings.
+
+    Only a call matched to a run that keeps none is stored without them. A call
+    not matched (inbound phone tests often never are) names no run that asked
+    for that, and a finished call is not fetched again, so what is removed here
+    is lost for good: it is stored whole, and the reads decide what they show.
+
+    A lookup that fails raises ``RecordingLookupUnavailable``: the poll then
+    fetches the same calls again later, instead of losing their recordings.
+    """
+    if not matched_call_exec_id:
+        return True
+    if not organization_id:
+        return False
+
+    from simulate.utils.recording_visibility import linked_call_recordings_kept
+
+    with recording_lookups():
+        return bool(
+            linked_call_recordings_kept(matched_call_exec_id, organization_id, memo)
+        )
+
+
+def _withhold_pulled_simulation_recordings(normalized_data: dict[str, Any]) -> None:
+    """Strip recording URLs and inline audio data URIs from a pulled simulation
+    call whose run keeps no recordings, in place."""
+    from simulate.utils.recording_visibility import (
+        EVERY_URL_KEYS,
+        recording_urls_in,
+        withhold_every_url,
+        withhold_span_payload,
+    )
+
+    preserved_id = normalized_data.get("id")
+    withhold_span_payload(
+        normalized_data,
+        urls=EVERY_URL_KEYS | recording_urls_in(normalized_data),
+    )
+    withhold_every_url(normalized_data)
+    if preserved_id is not None:
+        normalized_data["id"] = preserved_id
+    if "rehost_uploads" in normalized_data:
+        normalized_data["rehost_uploads"] = {}
+
+
 def process_and_store_logs(
     logs: list,
     provider: ObservabilityProvider,
@@ -2317,10 +2427,28 @@ def process_and_store_logs(
     if redact and not pii_scrubber._ensure_engines():
         raise PIIScrubError(_PII_ENGINES_UNAVAILABLE)
 
+    # Read before any normaliser runs, so nothing of a deleted call (its
+    # recording included) is fetched or stored again.
+    deleted_calls, saved_tags = _stored_call_changes(
+        project, provider.provider, _extract_candidate_provider_call_ids(list(logs))
+    )
+    if deleted_calls:
+        logs = [
+            log
+            for log in logs
+            if deleted_calls.isdisjoint(_extract_candidate_provider_call_ids([log]))
+        ]
+        logger.info(
+            "provider_deleted_calls_not_stored_again",
+            provider_type=provider.provider,
+            n_calls=len(deleted_calls),
+        )
+
     stored = 0
     malformed = 0
     export_failed = 0
     sim_call_executions = _lookup_simulated_call_executions(project, list(logs))
+    recording_memo: dict[Any, Any] = {}
 
     for log in logs:
         provider_log_id = None
@@ -2374,6 +2502,10 @@ def process_and_store_logs(
                 continue
 
         if is_simulated:
+            if not _pulled_simulation_keeps_recordings(
+                matched_call_exec_id, mirror_organization_id, recording_memo
+            ):
+                _withhold_pulled_simulation_recordings(normalized_data)
             span_attrs = normalized_data.get("span_attributes")
             if not isinstance(span_attrs, dict):
                 span_attrs = {}
@@ -2386,6 +2518,12 @@ def process_and_store_logs(
             "provider": provider.provider,
             "provider_log_id": provider_log_id,
         }
+        call_tags = saved_tags.get(str(provider_log_id))
+        if call_tags:
+            tagged = dict(normalized_data.get("span_attributes") or {})
+            # The attribute the collector fills the trace's tags from.
+            tagged["tag.tags"] = json.dumps(call_tags, ensure_ascii=False)
+            normalized_data["span_attributes"] = tagged
 
         try:
             # CH25: no PG span/trace store; the fi-collector owns CH `spans` and

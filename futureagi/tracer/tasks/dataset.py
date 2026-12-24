@@ -39,6 +39,13 @@ class SpansUnavailableForExport(RuntimeError):
     """Raised when one or more requested spans cannot be read for export."""
 
 
+class RowsRefusedBySchema(ValueError):
+    """A dataset set to reject does not accept these spans' rows.
+
+    Its text is safe to show: a column and a reason, never a span's content.
+    """
+
+
 CHUNK_SIZE = 500  # Process 500 spans at a time
 CH_EXPORT_READ_BATCH_SIZE = 25
 CH_CHILD_TREE_TRACE_BATCH_SIZE = 5
@@ -478,23 +485,32 @@ def _is_json_container(text: str) -> bool:
     return isinstance(parsed, (dict, list))
 
 
-def _serialize_cell_value(value, *, data_type=None, field_name=None):
-    """Serialize a value for storage in a Cell's TextField."""
+def _serialize_cell_value(value, *, data_type=None, field_name=None, json_text=False):
+    """Serialize a value for storage in a Cell's TextField.
+
+    Text is stored as it is, in a json column too: prompts and evaluators read
+    the cell's text. ``json_text`` stores a json column's text as a JSON string
+    instead, for a dataset that refuses a json cell which does not parse.
+    """
     from tracer.services.dataset_bulk import unwrap_single_key_text_envelope
 
     if value is None:
         return None
-    if data_type == "json":
+    if data_type != "json":
+        value = unwrap_single_key_text_envelope(value)
+    elif json_text:
         if value == "":
             return None
-        if isinstance(value, (dict, list, bool, int, float)):
-            return json.dumps(value, default=str)
         if isinstance(value, str):
             if field_name not in ("input", "output") and _is_json_container(value):
                 return value
-            return json.dumps(value)
+            try:
+                value.encode()
+            except UnicodeEncodeError:
+                # Half of an emoji can only be stored escaped.
+                return json.dumps(value)
+            return json.dumps(value, ensure_ascii=False)
         return json.dumps(value, default=str)
-    value = unwrap_single_key_text_envelope(value)
     if isinstance(value, (dict, list)):
         return json.dumps(value, default=str)
     return str(value)
@@ -802,6 +818,56 @@ def _replay_import_chunk(receipt, dataset_id):
     }
 
 
+def _rejecting_dataset(dataset_id):
+    """The dataset when it is set to reject rows that don't match its schema."""
+    from model_hub.models.develop_dataset import Dataset
+    from model_hub.services.dataset_schema import rejecting_schema
+
+    dataset = (
+        Dataset.no_workspace_objects.filter(id=dataset_id)
+        .only("id", "dataset_config")
+        .first()
+    )
+    if dataset is None or rejecting_schema(dataset) is None:
+        return None
+    return dataset
+
+
+def _schema_mismatches(dataset_id, column_mappings, rows):
+    """``{row index: reason}`` of the rows a dataset set to reject refuses.
+
+    Raises ``RowsRefusedBySchema`` when the dataset can take no row at all.
+    """
+    from model_hub.models.develop_dataset import Column
+    from model_hub.services.dataset_schema import SchemaMismatch, added_row_mismatches
+
+    dataset = _rejecting_dataset(dataset_id)
+    if dataset is None:
+        return {}
+    ids = [str(mapping["column_id"]) for mapping in column_mappings]
+    names = {
+        str(column_id): name
+        for column_id, name in Column.no_workspace_objects.filter(
+            id__in=ids
+        ).values_list("id", "name")
+    }
+    try:
+        return added_row_mismatches(
+            dataset,
+            (
+                {
+                    names[key]: value
+                    for key, value in zip(ids, row, strict=True)
+                    if key in names
+                }
+                for row in rows
+            ),
+        )
+    except SchemaMismatch as error:
+        reason = str(error.detail[0])  # type: ignore[index]
+        raise RowsRefusedBySchema(reason) from None
+
+
 def _write_span_rows_and_cells(
     span_ids,
     dataset_id,
@@ -927,6 +993,60 @@ def _write_span_rows_and_cells(
         )
 
     column_types = _column_data_types(column_span_mapping_data)
+    json_text = (
+        "json" in column_types.values() and _rejecting_dataset(dataset_id) is not None
+    )
+
+    def stored_values(observation_span):
+        """One span's cell texts, in the order of the column mapping."""
+        values = []
+        for column_mapping in column_span_mapping_data:
+            field_name = _mapping_field_name(column_mapping)
+            observation_span_id = str(observation_span["id"])
+            metric_pair = row_pairs.get(observation_span_id)
+            value: Any
+            if not field_name:
+                value = None
+            elif field_name == "child_spans":
+                value = child_spans_cache.get(observation_span_id, [])
+            elif field_name == "eval_metrics":
+                value = dict(eval_metrics_cache.get(metric_pair, {}))
+            elif field_name == "annotation_metrics":
+                value = dict(annotation_metrics_cache.get(metric_pair, {}))
+            else:
+                value = _export_span_field_value(observation_span, field_name)
+            values.append(
+                _serialize_cell_value(
+                    value,
+                    data_type=column_types.get(str(column_mapping["column_id"])),
+                    field_name=field_name,
+                    json_text=json_text,
+                )
+            )
+        return values
+
+    span_values = [stored_values(span) for span in observation_spans]
+    mismatches = _schema_mismatches(dataset_id, column_span_mapping_data, span_values)
+    if mismatches:
+        if rejected is None:
+            # Every span is paired with a row here, so none can be left out. The
+            # row number counts only this call's spans, so the ids are named too.
+            index, reason = next(iter(mismatches.items()))
+            span = observation_spans[index]
+            raise RowsRefusedBySchema(
+                f"{reason} (trace {span.get('trace_id')}, span {span['id']})"
+            )
+        logger.warning(
+            "dataset_chunk_rows_out_of_schema",
+            dataset_id=str(dataset_id),
+            count=len(mismatches),
+            reasons=list(mismatches.values())[:3],
+        )
+        rejected.update(str(observation_spans[index]["id"]) for index in mismatches)
+        kept = [i for i in range(len(observation_spans)) if i not in mismatches]
+        observation_spans = [observation_spans[index] for index in kept]
+        span_values = [span_values[index] for index in kept]
+
     base_metadata: dict[str, Any] = (
         {"source_context": dict(source_context)}
         if isinstance(source_context, dict)
@@ -979,35 +1099,16 @@ def _write_span_rows_and_cells(
 
         created_rows = Row.objects.bulk_create(rows_to_create)
 
-        for observation_span, row in zip(observation_spans, created_rows, strict=True):
-            for column_mapping in column_span_mapping_data:
-                column_id = column_mapping["column_id"]
-                field_name = _mapping_field_name(column_mapping)
-
-                observation_span_id = str(observation_span["id"])
-                metric_pair = row_pairs.get(observation_span_id)
-                value: Any
-                if not field_name:
-                    value = None
-                elif field_name == "child_spans":
-                    value = child_spans_cache.get(observation_span_id, [])
-                elif field_name == "eval_metrics":
-                    value = dict(eval_metrics_cache.get(metric_pair, {}))
-                elif field_name == "annotation_metrics":
-                    value = dict(annotation_metrics_cache.get(metric_pair, {}))
-                else:
-                    value = _export_span_field_value(observation_span, field_name)
-
+        for values, row in zip(span_values, created_rows, strict=True):
+            for column_mapping, value in zip(
+                column_span_mapping_data, values, strict=True
+            ):
                 cell = Cell(
                     id=uuid.uuid4(),
                     dataset_id=dataset_id,
-                    column_id=column_id,
+                    column_id=column_mapping["column_id"],
                     row=row,
-                    value=_serialize_cell_value(
-                        value,
-                        data_type=column_types.get(str(column_id)),
-                        field_name=field_name,
-                    ),
+                    value=value,
                 )
                 cells_to_create.append(cell)
 

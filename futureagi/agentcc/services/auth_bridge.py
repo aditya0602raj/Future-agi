@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 from django.core.cache import cache
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Q, QuerySet
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
@@ -213,16 +213,16 @@ def notify_gateway_key_change(*, key_pk: Any, gateway_key_id: str) -> bool:
 
 
 def _live_keys(org: "Organization | None" = None) -> QuerySet[AgentccAPIKey]:
-    """Active, not deleted, not expired and not in a deleted workspace; the
-    org's only, when given."""
-    qs = (
-        AgentccAPIKey.no_workspace_objects.filter(
-            status=AgentccAPIKey.ACTIVE,
-            deleted=False,
-        )
-        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
-        .filter(Q(workspace__isnull=True) | Q(workspace__is_active=True))
-    )
+    """Active, not deleted and not expired; the org's only, when given.
+
+    Deleting a workspace marks its keys revoked (``retire_workspace_keys``). A
+    key still active in an inactive workspace is from before deletes did that,
+    or staff switched the workspace off: it keeps working until someone revokes
+    it."""
+    qs = AgentccAPIKey.no_workspace_objects.filter(
+        status=AgentccAPIKey.ACTIVE,
+        deleted=False,
+    ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=timezone.now()))
     if org:
         qs = qs.filter(organization=org)
     return qs
@@ -541,7 +541,12 @@ def provision_key(
 def update_key(api_key, **kwargs):
     """
     Update an API key on the Go gateway and update the local record.
-    Accepted kwargs: name, owner, models, providers, metadata.
+    Accepted kwargs: name, owner, models, providers, metadata,
+    metadata_enforcement, expires_at.
+
+    The gateway's key update takes no expiry. A changed one is stored here,
+    which raises the row's version, and every gateway replica applies it with
+    its next key list, at most a minute later.
     """
     if "metadata" in kwargs:
         # The gateway merges metadata into the key, so every update re-sends
@@ -602,6 +607,7 @@ def update_key(api_key, **kwargs):
         "allowed_providers",
         "metadata",
         "metadata_enforcement",
+        "expires_at",
     ):
         if field in kwargs:
             setattr(api_key, field, kwargs[field])
@@ -661,9 +667,23 @@ def revoke_gateway_key_best_effort(gateway_key_id: str) -> bool:
     return revoked
 
 
+def _mark_revoked(api_key):
+    """Mark ``api_key`` revoked, and with it every live deployment grant made
+    from it. The grants' own keys go to the gateway when this commits."""
+    from agentcc.services import deployment_grants
+
+    with transaction.atomic():
+        # A grant's row before its key's row: the lock order of deployment_grants.
+        deployment_grants.lock_grant_of(api_key)
+        api_key.status = AgentccAPIKey.REVOKED
+        api_key.save(update_fields=["status", "updated_at"])
+        deployment_grants.key_revoked(api_key)
+
+
 def revoke_key(api_key):
     """
-    Revoke an API key on the Go gateway and mark it locally as revoked.
+    Revoke an API key on the Go gateway and mark it locally as revoked,
+    together with the deployment grants made from it.
 
     Django is always marked REVOKED (security-first). If the gateway is
     unreachable, ``gateway_failed`` is returned as True so the caller
@@ -695,8 +715,7 @@ def revoke_key(api_key):
     else:
         _clear_orphan_gateway_key(api_key.gateway_key_id)
 
-    api_key.status = AgentccAPIKey.REVOKED
-    api_key.save(update_fields=["status", "updated_at"])
+    _mark_revoked(api_key)
     return api_key, gateway_failed
 
 
@@ -749,7 +768,12 @@ def _push_rotated_key(client, api_key) -> bool:
     # GatewayClientError (a transport error, a 2xx that is not JSON), is the
     # gateway missing the change, never an error that loses the new secret.
     try:
-        client.import_keys([gateway_key_payload(api_key)])
+        # The gateway replaces the whole key with this payload, so it carries
+        # the platform's own limits too (scopes, spend budget), as a sync does.
+        server_metadata = server_metadata_for_keys([api_key]).get(api_key.pk)
+        client.import_keys(
+            [gateway_key_payload(api_key, server_metadata=server_metadata)]
+        )
     except Exception as exc:  # noqa: BLE001 - call into the gateway after the commit: logged, reported as gateway_failed
         logger.exception(
             "gateway_unreachable_on_secret_rotation",
@@ -987,17 +1011,15 @@ def retire_key(api_key):
 
     The gateway answers first, so a deleted key stops authenticating at once.
     A gateway that does not hold the key (404) or wrote a durable tombstone
-    (503 ``key_not_held_tombstoned``) counts as revoked; any other gateway
-    error raises ``GatewayClientError`` and leaves the key as it was.
+    (503 ``key_not_held_tombstoned``, audited as not confirmed) counts as
+    revoked; any other gateway error raises ``GatewayClientError`` and leaves
+    the key as it was. The deployment grants made from the key are revoked too.
     """
     if api_key.gateway_key_id:
-        try:
-            get_gateway_client().revoke_key(api_key.gateway_key_id)
-        except GatewayClientError as e:
-            if e.status_code != 404 and not _is_tombstoned_revocation(e):
-                raise
-    api_key.status = AgentccAPIKey.REVOKED
-    api_key.save(update_fields=["status", "updated_at"])
+        _revoke_for_retirement(get_gateway_client(), api_key)
+    # Committed before the delete: the gateway has already revoked the key, so a
+    # delete that fails must not bring it or its grants back.
+    _mark_revoked(api_key)
     api_key.delete()
     return api_key
 
@@ -1138,9 +1160,15 @@ def sync_keys(org=None):
                     source=gw_entry.get("source"),
                 )
                 continue
-            local_row = AgentccAPIKey.no_workspace_objects.filter(
+            gw_org_id = str((gw_entry.get("metadata") or {}).get("org_id", ""))
+            if org_id_str and gw_org_id != org_id_str:
+                continue
+            local_row_qs = AgentccAPIKey.no_workspace_objects.filter(
                 gateway_key_id=orphan_id
-            ).first()
+            )
+            if org is not None:
+                local_row_qs = local_row_qs.filter(organization=org)
+            local_row = local_row_qs.first()
             if local_row is not None and _is_same_key(
                 local_row, key_prefix=gw_entry.get("key_prefix", "")
             ):
@@ -1175,12 +1203,12 @@ def sync_keys(org=None):
 
     # Bulk-fetch all local keys in one query instead of N+1
     all_gw_ids = [gk["id"] for gk in org_gateway_keys if gk.get("id")]
-    existing_keys = {
-        k.gateway_key_id: k
-        for k in AgentccAPIKey.no_workspace_objects.filter(
-            gateway_key_id__in=all_gw_ids,
-        )
-    }
+    existing_qs = AgentccAPIKey.no_workspace_objects.filter(
+        gateway_key_id__in=all_gw_ids,
+    )
+    if org is not None:
+        existing_qs = existing_qs.filter(organization=org)
+    existing_keys = {k.gateway_key_id: k for k in existing_qs}
     # Keys deleted in Django stay deleted: Sync never stores them again.
     deleted_qs = AgentccAPIKey._base_manager.filter(
         gateway_key_id__in=all_gw_ids, deleted=True
@@ -1205,6 +1233,19 @@ def sync_keys(org=None):
         if local_key and org and local_key.organization_id != org.id:
             # A stored key of another organization is left as it is.
             logger.warning("sync_keys_other_org_key", gateway_key_id=gateway_key_id)
+            continue
+
+        gk_org_id = str((gk.get("metadata") or {}).get("org_id", ""))
+        if (
+            local_key is not None
+            and gk_org_id
+            and str(local_key.organization_id) != gk_org_id
+        ):
+            logger.warning(
+                "sync_keys_id_collision",
+                gateway_key_id=gateway_key_id,
+                hint="gateway key organization does not match local key",
+            )
             continue
 
         if local_key and not _is_same_key(
@@ -1272,27 +1313,37 @@ def sync_keys(org=None):
                 )
                 continue  # Skip — can't create without org
 
-            AgentccAPIKey.no_workspace_objects.update_or_create(
-                gateway_key_id=gateway_key_id,
-                defaults={
-                    "organization": gw_org,
-                    "key_prefix": gk.get("key_prefix", ""),
-                    "name": gk.get("name", ""),
-                    "owner": gk.get("owner", ""),
-                    "status": (
-                        AgentccAPIKey.ACTIVE
-                        if gk.get("status") != "revoked"
-                        else AgentccAPIKey.REVOKED
-                    ),
-                    "allowed_models": gk.get("models") or [],
-                    "allowed_providers": gk.get("providers") or [],
-                    "metadata": gk.get("metadata") or {},
-                    "metadata_enforcement": gk.get("metadata_enforcement") or "off",
-                    # The row records the key's expiry as the gateway holds it.
-                    "expires_at": _gateway_expires_at(gk),
-                    "deleted": False,
-                },
-            )
+            try:
+                with transaction.atomic():
+                    AgentccAPIKey.no_workspace_objects.update_or_create(
+                        gateway_key_id=gateway_key_id,
+                        organization=gw_org,
+                        defaults={
+                            "key_prefix": gk.get("key_prefix", ""),
+                            "name": gk.get("name", ""),
+                            "owner": gk.get("owner", ""),
+                            "status": (
+                                AgentccAPIKey.ACTIVE
+                                if gk.get("status") != "revoked"
+                                else AgentccAPIKey.REVOKED
+                            ),
+                            "allowed_models": gk.get("models") or [],
+                            "allowed_providers": gk.get("providers") or [],
+                            "metadata": gk.get("metadata") or {},
+                            "metadata_enforcement": gk.get("metadata_enforcement")
+                            or "off",
+                            # The row records the key's expiry as the gateway holds it.
+                            "expires_at": _gateway_expires_at(gk),
+                            "deleted": False,
+                        },
+                    )
+            except IntegrityError:
+                logger.warning(
+                    "sync_keys_id_collision",
+                    gateway_key_id=gateway_key_id,
+                    hint="gateway key ID already belongs to another organization",
+                )
+                continue
 
     return org_key_count + _restore_missing_keys(client, org, gateway_key_ids)
 

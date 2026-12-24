@@ -16,7 +16,12 @@ import litellm
 import structlog
 import yaml
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
-from django.db import close_old_connections, transaction
+from django.db import (
+    DatabaseError,
+    InterfaceError,
+    close_old_connections,
+    transaction,
+)
 from django.db.models import Q
 from django.http import Http404
 from drf_yasg import openapi
@@ -24,6 +29,7 @@ from drf_yasg.utils import swagger_auto_schema
 from redis.exceptions import RedisError
 from rest_framework import serializers, viewsets
 from rest_framework.decorators import action
+from rest_framework.exceptions import APIException
 from rest_framework.generics import CreateAPIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
@@ -83,6 +89,7 @@ from model_hub.serializers.contracts import (
     RunPromptForRowsRequestSerializer,
     RunPromptOptionsResponseSerializer,
 )
+from model_hub.serializers.dataset_summary import DatasetSummaryQuerySerializer
 from model_hub.serializers.decision_models import (
     DecisionModelGroupSerializer,
     ModelListQuerySerializer,
@@ -107,6 +114,8 @@ from model_hub.services.column_service import (
     create_run_prompt_column,
     update_column_for_rerun,
 )
+from model_hub.services.dataset_row_state import shown_rows
+from model_hub.services.dataset_summary_scope import resolve_summary_row_ids
 from model_hub.services.provider_key_auth import cleared_auth_state, replaces_saved_key
 from model_hub.services.run_prompt_ownership import (
     OwnershipLostError,
@@ -1165,14 +1174,16 @@ def populate_placeholders(
 ):
     """Fill a prompt's placeholders with this row's values.
 
-    With ``strict`` (the default), a placeholder the template prints that has
-    no value in this row (a missing or deleted column, a column whose value
-    could not be read, a missing key) raises
-    ``UnresolvedPromptPlaceholdersError`` and the prompt is not sent. Only
-    the template is checked, so text inside a value that looks like a
-    placeholder stays literal. A column the template does not use never
-    blocks the row. ``strict=False`` keeps the best-effort rendering for
-    callers that only display the prompt.
+    A placeholder that has no value in this row (a missing or deleted column,
+    a missing key, an index past the end of a list) renders as empty text in
+    Mustache. Jinja and f-string templates refuse it; in Jinja, ``| default``
+    or a condition makes a value optional.
+
+    With ``strict`` (the default), a prompt that could not be prepared, or
+    whose column values could not be read from the database, raises instead of
+    being returned with its placeholders in it, and text inside a value that
+    looks like a placeholder is kept as written. ``strict=False`` keeps the
+    best-effort rendering for callers that only display the prompt.
     """
     try:
         dataset = Dataset.objects.get(id=dataset_id)
@@ -1244,6 +1255,10 @@ def populate_placeholders(
                     sanitized_col_id = sanitize_uuid_for_jinja(column_id)
                     context[sanitized_col_id] = cell_value
             except Exception as e:
+                if strict and isinstance(e, (DatabaseError, InterfaceError)):
+                    # The row may have a value: do not send a blank in its place.
+                    logger.exception("prompt_column_read_failed")
+                    raise PromptPreparationError() from None
                 logger.exception(
                     f"Error processing column {column_id} ({column.name if 'column' in locals() else 'unknown'}): {e}"
                 )
@@ -1550,14 +1565,23 @@ def process_text_with_media(
         if effective_format == "jinja":
             effective_format = TEMPLATE_FORMAT_JINJA2
         try:
+            # In Mustache, a placeholder without a value renders as empty text.
             processed_text = render_template(
                 part.text,
                 context,
                 template_format=effective_format,
-                strict=strict,
                 escape_mustache=escape_mustache,
             )
         except PromptRenderLimitError:
+            if strict and effective_format in (None, "", TEMPLATE_FORMAT_JINJA2):
+                # The bounded Jinja render reports a missing value as a size
+                # limit. Name the value instead.
+                render_template(
+                    part.text,
+                    context,
+                    template_format=effective_format,
+                    strict=True,
+                )
             raise
         except Exception as error:  # noqa: BLE001 - renderers raise distinct errors
             if template_format != TEMPLATE_FORMAT_FSTRING:
@@ -1566,8 +1590,8 @@ def process_text_with_media(
             raise TemplateRenderError(type(error).__name__) from None
         uuid_pattern = r"\{\{[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}\}\}"
         # The template's own {{<column id>}} placeholders were sanitized before
-        # rendering, and a strict render already refused any without a value,
-        # so in strict mode such text came from a value and is kept as written.
+        # rendering, so such text came from a value. Strict mode keeps it as
+        # written.
         if not strict and re.search(uuid_pattern, processed_text, re.IGNORECASE):
             logger.warning("unreplaced_uuid_placeholders")
             processed_text = re.sub(
@@ -2583,7 +2607,10 @@ class RunPrompts:
 
     def empty_column(self, column):
         cells = Cell.objects.filter(
-            dataset=self.run_prompt_model.dataset, column=column, deleted=False
+            dataset=self.run_prompt_model.dataset,
+            column=column,
+            deleted=False,
+            row__deleted=False,
         ).all()
 
         for cell in cells:
@@ -2766,7 +2793,7 @@ PREVIEW_RUN_PROMPT_ROW_TIMEOUT_SECONDS = 25.0
 PREVIEW_RUN_PROMPT_MIN_ROW_TIMEOUT_SECONDS = 1.0
 PREVIEW_RUN_PROMPT_TIMEOUT_MESSAGE = (
     "Error: Preview timed out before this row could complete. "
-    "Try testing fewer rows or a faster model."
+    "Try testing fewer rows or a faster model. Running the column waits longer."
 )
 
 
@@ -2880,8 +2907,13 @@ class PreviewRunPromptColumnView(APIView):
                         [PREVIEW_RUN_PROMPT_TIMEOUT_MESSAGE] * remaining_rows
                     )
                     break
+                # The rows left share the time left, so one row may use all of it.
                 row_timeout = min(
-                    PREVIEW_RUN_PROMPT_ROW_TIMEOUT_SECONDS, remaining_seconds
+                    remaining_seconds,
+                    max(
+                        PREVIEW_RUN_PROMPT_ROW_TIMEOUT_SECONDS,
+                        remaining_seconds / (len(rows) - len(responses)),
+                    ),
                 )
                 try:
                     output_format = config.get("output_format", "string")
@@ -2949,7 +2981,15 @@ class PreviewRunPromptColumnView(APIView):
                     )
                     break
                 except Exception as e:
-                    responses.append(str(e))
+                    # The handlers reword a provider's timeout, so go by the clock.
+                    row_seconds = remaining_seconds - (
+                        preview_deadline - _preview_monotonic()
+                    )
+                    responses.append(
+                        PREVIEW_RUN_PROMPT_TIMEOUT_MESSAGE
+                        if row_seconds >= row_timeout
+                        else str(e)
+                    )
                     value_infos = {"metadata": {"usage": {}, "cost": {}}}
             return self._gm.success_response(
                 {
@@ -3047,7 +3087,7 @@ class EditRunPromptColumnView(APIView):
                         message="Editing run prompt while it's running. Current run will be cancelled.",
                     )
 
-                Cell.objects.filter(column=column).update(
+                Cell.objects.filter(column=column, row__deleted=False).update(
                     value="",
                     value_infos=json.dumps({}),
                     status=CellStatus.RUNNING.value,
@@ -3118,38 +3158,41 @@ class EditRunPromptColumnView(APIView):
                     status=None,  # Don't update status here
                 )
 
-                # Store run_prompter id for triggering workflow after transaction
                 run_prompter_id = str(run_prompter.id)
 
-            # Directly trigger the Temporal workflow after transaction commits
-            from model_hub.tasks.run_prompt import process_prompts_single
+                # Start the job before the commit: its worker waits for this
+                # transaction (process_editing_prompt), and a job that cannot be
+                # started leaves the prompt and its answers as they were.
+                from model_hub.tasks.run_prompt import process_prompts_single
 
-            try:
-                result = process_prompts_single.apply_async(
-                    args=(
-                        {
-                            "type": "editing",
-                            "prompt_id": run_prompter_id,
-                            "revision": run_prompter.updated_at.isoformat(),
-                        },
+                try:
+                    result = process_prompts_single.apply_async(
+                        args=(
+                            {
+                                "type": "editing",
+                                "prompt_id": run_prompter_id,
+                                "revision": run_prompter.updated_at.isoformat(),
+                            },
+                        ),
+                        dispatch_timeout_seconds=10,
                     )
-                )
-                logger.info(
-                    "run_prompt_edit_workflow_started",
-                    run_prompt_id=run_prompter_id,
-                    workflow_id=str(result.id) if result else "None",
-                )
-            except Exception as e:
-                logger.exception(
-                    "run_prompt_edit_workflow_start_failed",
-                    run_prompt_id=run_prompter_id,
-                    error=str(e),
-                )
-                # Dispatch may have succeeded before the response failed. Leave
-                # this revision visible to its worker or the recovery sweep.
-                return self._gm.internal_server_error_response(
-                    "Failed to start run prompt workflow"
-                )
+                    logger.info(
+                        "run_prompt_edit_workflow_started",
+                        run_prompt_id=run_prompter_id,
+                        workflow_id=str(result.id) if result else "None",
+                    )
+                except Exception as e:
+                    logger.exception(
+                        "run_prompt_edit_workflow_start_failed",
+                        run_prompt_id=run_prompter_id,
+                        error=str(e),
+                    )
+                    # If it did start before the error, its revision never
+                    # exists and the worker skips it.
+                    transaction.set_rollback(True)
+                    return self._gm.internal_server_error_response(
+                        "Failed to start run prompt workflow"
+                    )
 
             return self._gm.success_response("Run prompt column updated successfully")
 
@@ -3377,11 +3420,12 @@ class DatasetRunPromptStatsView(APIView):
     permission_classes = [IsAuthenticated]
     _gm = GeneralMethods()
 
-    @swagger_auto_schema(
+    @validated_request(
+        query_serializer=DatasetSummaryQuerySerializer,
         responses={
             200: DatasetRunPromptStatsResponseSerializer,
             **MODEL_HUB_ERROR_RESPONSES,
-        }
+        },
     )
     def get(self, request, dataset_id):
         try:
@@ -3395,6 +3439,10 @@ class DatasetRunPromptStatsView(APIView):
                 ).id
             ):
                 return self._gm.not_found("Dataset not found")
+
+            # None covers every row; a list (possibly empty) is the union of
+            # the selected splits' live rows.
+            row_ids = resolve_summary_row_ids(dataset, request.validated_query_data)
 
             # Get all run prompt columns for this dataset
             prompt_ids = request.query_params.get("prompt_ids", "")
@@ -3419,10 +3467,14 @@ class DatasetRunPromptStatsView(APIView):
                     dataset_id=dataset_id, deleted=False
                 )
 
-            response = get_prompt_stats(run_prompters, dataset_id)
+            response = get_prompt_stats(run_prompters, dataset_id, row_ids=row_ids)
 
             return self._gm.success_response(response)
 
+        except APIException as e:
+            # Scope refusals: an unknown split or version, or a saved version
+            # whose historical results are not kept.
+            return self._gm.custom_error_response(e.status_code, str(e.detail))
         except (ValidationError, ValueError) as e:
             error_message = get_specific_error_message(e)
             logger.warning("invalid_run_prompt_stats_request", error=error_message)
@@ -3500,13 +3552,21 @@ class LiteLLMModelListView(APIView):
             workspace_id=getattr(workspace, "id", None),
         )
 
+        # The rows the model manager lists and runs in this workspace: its own
+        # and the organization's rows saved without a workspace.
+        custom_models = (
+            CustomAIModel.no_workspace_objects.filter(
+                Q(workspace=workspace) | Q(workspace__isnull=True)
+            )
+            if workspace is not None
+            else CustomAIModel.objects.all()
+        )
         valid_providers.update(
-            CustomAIModel.objects.filter(organization=organization).values_list(
+            custom_models.filter(organization=organization).values_list(
                 "provider", flat=True
             )
         )
 
-        workspace = getattr(request, "workspace", None)
         workspace_id = getattr(workspace, "id", None)
 
         from model_hub.services.gateway_provider_keys import (
@@ -3707,6 +3767,9 @@ class LiteLLMModelVoicesView(APIView):
             )
 
             if not model_info:
+                # A saved speech prompt may name a model the picker hides.
+                model_info = model_manager.find_hidden_model(model_name)
+            if not model_info:
                 return self._gm.not_found(f"Model '{model_name}' not found")
 
             # Extract voice and format information
@@ -3860,22 +3923,24 @@ class RunPromptForRowsView(APIView):
             run_prompt = None
             if selected_all_rows:
                 run_prompt = RunPrompter.objects.get(id=run_prompt_ids[0])
-                if row_ids and len(row_ids) > 0:
-                    row_ids = list(
+                # The rows the unfiltered grid shows, minus the unticked ones.
+                row_ids = list(
+                    shown_rows(
                         Row.objects.filter(dataset=run_prompt.dataset, deleted=False)
-                        .exclude(id__in=row_ids)
-                        .values_list("id", flat=True)
                     )
-                else:
-                    row_ids = list(
-                        Row.objects.filter(
-                            dataset=run_prompt.dataset, deleted=False
-                        ).values_list("id", flat=True)
-                    )
-            revisions = queue_prompt_rows(run_prompt_ids, row_ids)
-            run_all_prompts_task.apply_async(
-                args=(run_prompt_ids, row_ids), kwargs={"revisions": revisions}
-            )
+                    .exclude(id__in=row_ids or [])
+                    .values_list("id", flat=True)
+                )
+            # One unit: a job that cannot be started leaves the answers in place.
+            with transaction.atomic():
+                revisions = queue_prompt_rows(run_prompt_ids, row_ids)
+                # The prompts hold the rows (queued_row_ids). Sent along as well,
+                # a large selection would not fit in one job.
+                run_all_prompts_task.apply_async(
+                    args=(run_prompt_ids, []),
+                    kwargs={"revisions": revisions},
+                    dispatch_timeout_seconds=10,
+                )
             return self._gm.success_response(
                 {"success": "Run prompts queued for processing."}
             )
@@ -3888,8 +3953,6 @@ class RunPromptForRowsView(APIView):
 @temporal_activity(time_limit=4 * 3600, queue="tasks_l", max_retries=5, retry_delay=60)
 def run_all_prompts_task(run_prompt_ids, row_ids, revisions=None):
     """Run selected rows through the same lease/ownership path as full runs."""
-    from django.utils.dateparse import parse_datetime
-
     from model_hub.tasks.run_prompt import process_editing_prompt
 
     # Compatibility for activities queued before revisions were included.
@@ -3908,15 +3971,9 @@ def run_all_prompts_task(run_prompt_ids, row_ids, revisions=None):
             }
         revisions = queue_prompt_rows(run_prompt_ids, row_ids, **legacy_request)
     for run_prompt_id in run_prompt_ids:
+        # This job can start before the request that queued it commits. The
+        # revision is compared under the prompt's lock, which waits for that; a
+        # prompt that was changed since, or never committed, is skipped there.
         revision = revisions.get(str(run_prompt_id))
-        revision_at = parse_datetime(revision) if revision else None
-        if (
-            revision_at is None
-            or not RunPrompter.objects.filter(
-                id=run_prompt_id,
-                status=StatusType.RUNNING.value,
-                updated_at=revision_at,
-            ).exists()
-        ):
-            continue
-        process_editing_prompt(run_prompt_id, row_ids=row_ids, revision=revision)
+        if revision:
+            process_editing_prompt(run_prompt_id, row_ids=row_ids, revision=revision)

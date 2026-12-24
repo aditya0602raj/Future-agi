@@ -368,8 +368,9 @@ class TestAgentccGatewayAPI:
             {"name": "echo", "arguments": {"message": "hello"}},
             format="json",
         )
-        assert no_mcp.status_code == status.HTTP_400_BAD_REQUEST
+        assert no_mcp.status_code == status.HTTP_404_NOT_FOUND
         mock_client.mcp_test_tool.assert_not_called()
+        mock_client.mcp_call_tool.assert_not_called()
 
     @patch("agentcc.views.gateway.get_gateway_client")
     def test_gateway_batch_submit_requires_an_organization(
@@ -2600,9 +2601,13 @@ class TestRequestLogMetadataValues:
         assert result["application"] == ["checkout", "search"]
         assert result["service"] == ["answer", "fraud-check", "recommendations"]
 
-    def test_provider_and_model_values_are_distinct_and_workspace_scoped(
+    def test_provider_and_model_values_are_distinct_and_follow_the_log_scope(
         self, auth_client, organization, user, tagged_logs
     ):
+        # auth_client is the organization Owner: the filter options cover the
+        # logs the Owner's Logs page lists, which are every workspace's. A
+        # workspace member's options stay workspace-scoped
+        # (test_request_log_workspace_visibility).
         other_workspace = Workspace.no_workspace_objects.create(
             name="Other request log workspace",
             organization=organization,
@@ -2618,8 +2623,8 @@ class TestRequestLogMetadataValues:
         response = auth_client.get("/agentcc/request-logs/metadata-values/")
         assert response.status_code == status.HTTP_200_OK
         result = response.json()["result"]
-        assert result["provider"] == ["anthropic", "openai"]
-        assert result["model"] == ["claude-3", "gpt-4"]
+        assert result["provider"] == ["anthropic", "openai", "other-provider"]
+        assert result["model"] == ["claude-3", "gpt-4", "other-model"]
 
     @patch("agentcc.services.request_log_metadata.METADATA_VALUES_SAMPLE_SIZE", 2)
     @patch("agentcc.services.request_log_metadata.METADATA_VALUES_LIMIT", 1)

@@ -527,6 +527,23 @@ def test_public_automation_rules_list_detail_enable_disable_with_persisted_rule(
     assert enable_resp.json()["data"]["enabled"] is True
     assert AutomationRule.no_workspace_objects.get(pk=rule.id).enabled is True
 
+    # Over the plan limit, enabling a rule that is on still answers 200 unchanged;
+    # a rule that is off stays off.
+    monkeypatch.setattr(
+        "model_hub.utils.annotation_queue_helpers.automation_rule_entitlement_check",
+        lambda _rule: SimpleNamespace(allowed=False, reason="Plan limit reached"),
+    )
+    rule_url = f"/tracer/public/v1/projects/{project_a.id}/automation-rules/{rule.id}/"
+    enabled_again = full_client.post(f"{rule_url}enable/", {}, format="json")
+    assert enabled_again.status_code == status.HTTP_200_OK, enabled_again.content
+    assert enabled_again.json()["data"]["enabled"] is True
+
+    disabled = full_client.post(f"{rule_url}disable/", {}, format="json")
+    assert disabled.status_code == status.HTTP_200_OK, disabled.content
+    refused = full_client.post(f"{rule_url}enable/", {}, format="json")
+    assert refused.status_code == status.HTTP_400_BAD_REQUEST, refused.content
+    assert AutomationRule.no_workspace_objects.get(pk=rule.id).enabled is False
+
     # Cross-org project lookup returns 404
     cross_resp = read_client.get(
         f"/tracer/public/v1/projects/{project_b.id}/automation-rules/{rule.id}/"
@@ -606,3 +623,151 @@ def test_public_scores_list_returns_own_scores_only(window_on):
     assert body["data"][0]["value"] == 0.7
     assert body["data"][0]["deleted"] is False
     assert body["has_more"] is False
+
+
+def test_public_trace_tags_answers_400_for_a_name_saved_tags_refuse(settings):
+    settings.FI_SAVED_TAGS_ENABLED = True
+    org, ws, user, project = _make_tenant("tag-name")
+    client = _api_key_client(*_mint_api_key(org, user, scope="full", workspace=ws))
+    trace = Trace.no_workspace_objects.create(project=project, name="tagged")
+
+    resp = client.post(
+        f"/tracer/public/v1/projects/{project.id}/traces/tags/",
+        {"trace_ids": [str(trace.id)], "add": ["x" * 101]},
+        format="json",
+    )
+
+    assert resp.status_code == status.HTTP_400_BAD_REQUEST, resp.content
+    assert "at most 100 characters" in resp.content.decode()
+    trace.refresh_from_db()
+    assert not trace.tags
+
+
+def test_public_export_error_says_what_to_change_when_a_limit_stopped_it():
+    from tracer.models.bulk_export import BulkExportJob
+    from tracer.services.bulk_export import EXPORT_TIMED_OUT_MESSAGE
+    from tracer.views.public_query import EXPORT_FAILED_MESSAGE
+
+    org, ws, user, project = _make_tenant("export-error")
+    client = _api_key_client(
+        *_mint_api_key(org, user, scope="observe:read", workspace=ws)
+    )
+
+    def error_shown_for(stored):
+        job = BulkExportJob.objects.create(
+            project=project,
+            created_by=user,
+            row_type="traces",
+            status="failed",
+            error=stored,
+        )
+        resp = client.get(f"/tracer/public/v1/projects/{project.id}/exports/{job.id}/")
+        assert resp.status_code == status.HTTP_200_OK, resp.content
+        return resp.json()["error"]
+
+    assert error_shown_for(EXPORT_TIMED_OUT_MESSAGE) == EXPORT_TIMED_OUT_MESSAGE
+    # Any other stored text stays private.
+    assert error_shown_for("bucket acme-private refused") == EXPORT_FAILED_MESSAGE
+
+
+def test_public_list_that_runs_out_of_time_suggests_a_shorter_range(monkeypatch):
+    from tracer.services.clickhouse.read_budget import ReadDeadlineExceeded
+    from tracer.views import public_query
+
+    def out_of_time(*_args, **_kwargs):
+        raise ReadDeadlineExceeded("deadline")
+
+    monkeypatch.setattr(public_query, "list_resource", out_of_time)
+    org, ws, user, project = _make_tenant("slow-read")
+    client = _api_key_client(
+        *_mint_api_key(org, user, scope="observe:read", workspace=ws)
+    )
+
+    resp = client.get(f"/tracer/public/v1/projects/{project.id}/runs/")
+
+    assert resp.status_code == status.HTTP_503_SERVICE_UNAVAILABLE, resp.content
+    assert public_query.READ_TOO_LONG_MESSAGE in resp.content.decode()
+
+
+def test_public_queue_add_names_missing_and_unfinished_traces(monkeypatch):
+    from django.utils import timezone
+
+    from model_hub.models.annotation_queues import AnnotationQueue, QueueItem
+    from model_hub.utils.annotation_queue_helpers import (
+        TRACE_IN_PROGRESS_ADD_ERROR,
+        _CHTraceSource,
+    )
+    from model_hub.views import annotation_queues as app_queues
+
+    org, ws, user, project = _make_tenant("queue-add")
+    client = _api_key_client(*_mint_api_key(org, user, scope="full", workspace=ws))
+    queue = AnnotationQueue.no_workspace_objects.create(
+        name="public-add",
+        organization=org,
+        workspace=ws,
+        project=project,
+        created_by=user,
+    )
+    finished, running, missing = (str(uuid.uuid4()) for _ in range(3))
+    sources = {
+        ("trace", trace_id): _CHTraceSource(
+            trace_id,
+            SimpleNamespace(
+                name="root",
+                input="",
+                output="",
+                latency_ms=1,
+                status=span_status,
+                start_time=timezone.now(),
+                # Neither root has an end, so only the status tells them apart.
+                end_time=None,
+                project_id=project.id,
+            ),
+        )
+        for trace_id, span_status in ((finished, "OK"), (running, "UNSET"))
+    }
+    # The ClickHouse read; everything after it is the shipped code.
+    monkeypatch.setattr(
+        app_queues, "resolve_source_objects_bulk", lambda *_args, **_kwargs: sources
+    )
+
+    def add(*trace_ids):
+        resp = client.post(
+            f"/tracer/public/v1/projects/{project.id}/annotation-queues/"
+            f"{queue.id}/items/",
+            {"items": [{"object_type": "trace", "object_id": i} for i in trace_ids]},
+            format="json",
+        )
+        assert resp.status_code == status.HTTP_200_OK, resp.content
+        return resp.json()
+
+    not_found = [{"object_type": "trace", "object_id": missing}]
+    unavailable = [
+        {
+            "object_type": "trace",
+            "object_id": running,
+            "reason": TRACE_IN_PROGRESS_ADD_ERROR,
+        }
+    ]
+
+    # Requests that add nothing still name every object.
+    assert add(missing) == {
+        "added": 0,
+        "unchanged": 0,
+        "not_found": not_found,
+        "unavailable": [],
+    }
+    assert add(running) == {
+        "added": 0,
+        "unchanged": 0,
+        "not_found": [],
+        "unavailable": unavailable,
+    }
+    assert add(finished, missing, running) == {
+        "added": 1,
+        "unchanged": 0,
+        "not_found": not_found,
+        "unavailable": unavailable,
+    }
+    added = QueueItem.no_workspace_objects.filter(queue=queue, deleted=False)
+    assert [str(item.trace_id) for item in added] == [finished]

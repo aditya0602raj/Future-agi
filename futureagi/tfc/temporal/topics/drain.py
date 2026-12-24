@@ -11,8 +11,11 @@ caps allow (``billing.resume_if_allowed``).
 ``TopicDrainWorkflow`` asks for the project's candidates
 (``sweep.candidates``), reads them 50 at a time through
 ``topics_drain_batch`` (``drain.drain_units``), and only after every batch
-succeeded moves the project's watermark. A project whose credits run out is
-paused and its watermark stays, so those units are read once it resumes.
+succeeded moves the project's watermark: no further than the first unit left
+for a later pass, so that unit is found again and holds back only what came
+after it. A project whose credits run out is paused and its watermark stays,
+so those units of the last two days (``sweep.MAX_BACKLOG``) are read once it
+resumes.
 
 After a pass that finished, the drain starts ``TopicWarmExploreWorkflow``
 (id ``topics-warm-explore-{project_id}``) and returns without waiting for
@@ -157,9 +160,21 @@ def _resume_paused(config) -> bool:
         return False
 
 
+def _send_unsent_charges() -> None:
+    try:
+        from ee.agenthub.topics import billing
+    except ImportError:
+        return
+    try:
+        billing.send_unsent()
+    except Exception:  # noqa: BLE001 - a charge not sent never stops the sweep
+        logger.exception("topics_unsent_charges_failed")
+
+
 def run_sweep_projects(input: dict | None = None) -> dict:
     """``{"projects": [{project_id, organization_id}]}``: the projects to
-    drain this pass."""
+    drain this pass. Its first page also sends the charges an interrupted
+    batch left behind (``billing.send_unsent``)."""
     from tracer.models.topics import TopicConfig
 
     after = (input or {}).get("after")
@@ -198,6 +213,8 @@ def run_sweep_projects(input: dict | None = None) -> dict:
     result: dict = {"projects": projects}
     if len(page) > PROJECT_PAGE:
         result["after"] = str(page[PROJECT_PAGE - 1].project_id)
+    if not after:
+        _send_unsent_charges()
     return result
 
 
@@ -510,6 +527,7 @@ class TopicDrainWorkflow:
             seeded = int(initial.get("sampled") or 0)
             totals["read"] = seeded
             unit_ids = unit_ids[seeded:]
+        waits_from = []
         for chunk in batches(unit_ids):
             result = await workflow.execute_activity(
                 "topics_drain_batch",
@@ -534,10 +552,17 @@ class TopicDrainWorkflow:
                     retry_policy=STEP_RETRY,
                 )
                 return {**totals, "status": "paused", "units": len(unit_ids)}
-        if totals["failed"]:
-            # Leave the previous watermark intact. Persisted units are
-            # de-duplicated, so a subsequent sweep retries only the gaps.
-            return {**totals, "status": "retry", "units": len(found["unit_ids"])}
+            if result.get("failed") or "waits_from" in result:
+                waits_from.append(result.get("waits_from"))
+        if watermark and waits_from:
+            # Units left for a later pass: the next sweep starts at the first
+            # of them (stored units are de-duplicated), or where this one did
+            # when that is not known.
+            watermark = (
+                min(watermark, *waits_from, key=datetime.fromisoformat)
+                if all(waits_from)
+                else None
+            )
         if watermark:
             await workflow.execute_activity(
                 "topics_advance_watermark",
@@ -545,6 +570,8 @@ class TopicDrainWorkflow:
                 start_to_close_timeout=STEP_TIMEOUT,
                 retry_policy=STEP_RETRY,
             )
+        if totals["failed"]:
+            return {**totals, "status": "retry", "units": len(found["unit_ids"])}
         if (found or {}).get("warm") and workflow.patched(WARM_PATCH):
             try:
                 # Only its start is awaited, never its end: the warm goes on

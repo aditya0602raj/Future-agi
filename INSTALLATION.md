@@ -482,7 +482,13 @@ namespaces, plus an empty network namespace (`network: "none"`) by default unles
 `CODE_EXECUTOR_ALLOW_NETWORK=true`, in which case container init installs an
 nftables egress policy allowing only `CODE_EXECUTOR_EGRESS_PORTS` (default
 `80,443`) and blocking loopback, RFC1918, link-local, cloud metadata and any
-`CODE_EXECUTOR_INTERNAL_CIDRS`.
+`CODE_EXECUTOR_INTERNAL_CIDRS`. To turn it on, set
+`CODE_EXECUTOR_ALLOW_NETWORK=true` in `.env` and run `docker compose up -d`.
+The model server (`serving`) is on a private address, so no code eval reaches
+it either way. The built-in Embedding Similarity and Semantic List Contains
+evals do not need to: the backend calls the model server and scores them
+itself. Your own code eval that calls the model server ends with an error that
+says so.
 
 Distributed (`docker-compose.distributed.yml`) places `code-executor` on the
 dedicated `executor` network alongside only the backend and worker services
@@ -867,6 +873,74 @@ is published by Omega EE's `publish-ee-registry` workflow to
 and pinned by `@sha256:...` digest, and the check that `/omega/console/?embed=1`
 answers 200).
 
+#### Let the Console use the models of Future AGI
+
+A Console chat can answer with a model from Future AGI's model list. Omega EE
+signs each of these calls with a private key of its own, and Future AGI accepts
+them only after you registered the public half. Until then such a chat answers
+`host_model_unavailable`.
+
+1. On the Omega EE machine, make the key pair. The private key stays there, as
+   a `0600` file in a `0700` folder, owned by the user Omega EE runs as:
+
+   ```bash
+   install -d -m 700 ~/omega-run-key
+   (umask 077 && openssl genpkey -algorithm ed25519 -out ~/omega-run-key/key.pem)
+   openssl pkey -in ~/omega-run-key/key.pem -pubout -out ~/omega-run-key/key.pub.pem
+   ```
+
+   (macOS ships LibreSSL, which may not know `ed25519`: use OpenSSL 1.1.1 or newer.)
+
+2. In the Future AGI checkout, register the public key. Choose a deployment id
+   and a key id, up to 64 letters, digits, `.`, `_` or `-`. Use `app` for
+   Standalone and `backend` for Distributed:
+
+   ```bash
+   docker compose exec -T -e SERVICE_TYPE=bootstrap -e STARTUP_DB_MUTATION_MODE=operator \
+     -e NO_STARTUP_DB_MUTATIONS=false app python manage.py agentcc_console_run_signer_keys \
+     --add --deployment selfhost-1 --kid run-key-1 --operator you@example.com \
+     --public-key="$(cat ~/omega-run-key/key.pub.pem)"
+   ```
+
+3. List the keys. This changes nothing and needs no extra settings:
+
+   ```bash
+   docker compose exec -T app python manage.py agentcc_console_run_signer_keys
+   ```
+
+4. On Compose, let the gateway take these calls on its published port. By
+   default only its internal admin port serves them. In `.env` set
+   `AGENTCC_ADMIN_LISTEN_ADDR=` (empty) and
+   `AGENTCC_ADMIN_URL=http://127.0.0.1:8080` (Standalone) or
+   `AGENTCC_ADMIN_URL=http://agentcc-gateway:8080` (Distributed), then run
+   `docker compose up -d`. This also puts the gateway's other `/-/` admin
+   endpoints on that port. They need the admin token, but let only Omega EE and
+   your own clients reach the port. Helm needs no change.
+
+5. Set all five settings on Omega EE and restart it. With only some of them it
+   does not start and names the missing ones:
+
+   | Setting on Omega EE | Set it to |
+   | --- | --- |
+   | `OMEGA_CONSOLE_RUN_SIGNER_KEY_PATH` | the path of `key.pem` as Omega EE sees it |
+   | `OMEGA_CONSOLE_RUN_SIGNER_KID` | the key id, `run-key-1` above |
+   | `OMEGA_EE_DEPLOYMENT_ID` | the deployment id, `selfhost-1` above |
+   | `OMEGA_FA_API_ORIGIN` | the address of the Future AGI API, without a path |
+   | `OMEGA_FA_GATEWAY_ORIGIN` | the address of the LLM gateway, without a path; it must also serve `/-/delegated/` (step 4) |
+
+   Omega EE accepts `https://` addresses, and `http://` only for its own
+   machine (`localhost`). If Omega EE runs in a container, Future AGI therefore
+   needs [HTTPS](deploy/README.md#reverse-proxy--tls).
+
+To change a key, register the new one first (two may be active for a
+deployment), switch Omega EE over, then revoke the old one:
+
+```bash
+docker compose exec -T -e SERVICE_TYPE=bootstrap -e STARTUP_DB_MUTATION_MODE=operator \
+  -e NO_STARTUP_DB_MUTATIONS=false app python manage.py agentcc_console_run_signer_keys \
+  --revoke --kid run-key-1 --operator you@example.com
+```
+
 ### Hosted agent runs on boxd
 
 With `HOSTED_SANDBOX_PROVIDER=boxd`, each hosted run gets its own
@@ -1103,7 +1177,8 @@ things:
    run `docker compose up -d`. Once `FI_UI_BIND` exposes the UI, the installer
    prints the exact line for your LAN address. The API accepts any origin by
    default until `FRONTEND_URL` or `APP_URL` names a public host; from then on
-   it accepts only the UI's origins and those in `CORS_ALLOWED_ORIGINS`.
+   it accepts only the UI's origins and those in `EXTRA_CSRF_ORIGINS`, or
+   exactly those in `CORS_ALLOWED_ORIGINS` when it is set.
 3. **A route to object storage.** Object storage (9005) listens on `127.0.0.1`
    only, in both Compose setups (`./bin/dev --distributed` excepted), because
    its API accepts the root credentials. Every link to a stored file (dataset
@@ -1113,7 +1188,10 @@ things:
    `127.0.0.1:9005`, for example a `files.example.com` virtual host with TLS
    that passes the path through unchanged (file URLs are
    `<MINIO_URL>/<bucket>/<key>`). For a single user, an SSH tunnel works too:
-   `ssh -L 9005:127.0.0.1:9005 your-host`.
+   `ssh -L 9005:127.0.0.1:9005 your-host`. Standalone refuses other containers
+   on its networks with 403, so a proxy that runs in a container must not
+   forward files to `app:9005`: give it `network_mode: host` and point it at
+   `127.0.0.1:9005`.
 4. **`MINIO_URL` set to the URL the browser uses**, such as
    `https://files.example.com` (or `http://localhost:9005` with the tunnel), in
    `.env`, followed by `docker compose up -d`.
@@ -1280,7 +1358,8 @@ reaches through the Omega gateway
 start the `omega-gateway` sidecar with Compose (`--profile omega`, built from
 `services/omega-gateway` with health checks when `OMEGA_GATEWAY_IMAGE` is unset)
 — or run the full local Omega stack (`--profile omega --profile omega-console-bundle --profile omega-ee`,
-which `./bin/install --with-omega` enables automatically, using `OMEGA_EE_IMAGE`
+which `./bin/install --with-omega` enables once the images and key files that
+deploy/README.md lists are in place, using `OMEGA_EE_IMAGE`
 defaulting to `futureagi/omega-ee:local` and writing `OMEGA_REMOTE_BASE_URL=http://omega-ee:8787`
 in `.env` when unset while keeping overlay defaults untouched when `--profile omega-ee`
 is not active) —
@@ -1405,7 +1484,8 @@ organization's own cache opt-in.
    `docker compose restart app` (Distributed: `agentcc-gateway`).
 4. Opt the organization in: **AI Gateway > Providers > Cache > Configure
    Cache** (or **AI Gateway > Settings > Org Config > Edit Config > Cache**), turn
-   caching on and save.
+   caching on and save. If you set `semantic` in step 2, also turn on **Enable
+   semantic cache** there: it is off for every organization until you do.
 
 The Cache tab then shows **Enabled: Yes**, and a second identical
 non-streaming request returns the `X-Agentcc-Cache: hit_exact` header.
@@ -1602,7 +1682,9 @@ selects and waits for the stack to be ready. Migrations run automatically on
 start. An install with empty version keys runs the release pinned in the
 checked-out compose file, so it gets the new release this way; one whose version keys are
 set, by you or by `./bin/update`, keeps running those versions until you change
-the keys (or use `./bin/update`, below).
+the keys (or use `./bin/update`, below). If you upgrade with the installer, set
+them all to the release you checked out, or empty them, before you run it:
+older images are not made for newer Compose files.
 
 Before `migrate` runs on Standalone, Distributed, or Helm (`bootstrap_install`), bootstrap checks `django_migrations` and refuses to proceed if Postgres records applied migrations missing from the running image (known renames such as `model_hub/0113 -> 0114` are allowlisted). If an intentional rollback hits this guard after verifying schema compatibility, set `FI_ALLOW_UNKNOWN_MIGRATIONS=true` on the Standalone `app` / Distributed `bootstrap` environment (or `config.extraEnv.FI_ALLOW_UNKNOWN_MIGRATIONS: "true"` on Helm) for that bootstrap run, otherwise redeploy the image that includes those migrations. On Standalone, the guard also runs on the cached-fingerprint skip path, so after a rollback keep `FI_ALLOW_UNKNOWN_MIGRATIONS=true` set across restarts until upgrading forward again.
 
@@ -1610,15 +1692,18 @@ When you upgrade from an earlier release, note these changes:
 
 - **UI and LLM gateway default to `127.0.0.1`.** Standalone, Distributed and
   `docker-compose.frontend.yml` now default `FI_UI_BIND` and `FI_GATEWAY_BIND`
-  to `127.0.0.1` instead of `0.0.0.0`. An upgraded install keeps what it had:
-  when the UI or gateway container publishes its port on every interface and
-  `.env` (or `deploy/.env.production`) does not set the variable, a manual
-  `./bin/update apply` and `./bin/install` write `FI_UI_BIND=0.0.0.0` and/or
-  `FI_GATEWAY_BIND=0.0.0.0` and say so. Set them to `127.0.0.1` afterwards to
-  keep the UI and gateway to the host. Fresh installs, and upgrades that run
-  without those tools (a plain `git pull && docker compose up -d`, an
-  automatic update, or after `docker compose down` removed the containers),
-  get `127.0.0.1`: remote
+  to `127.0.0.1`; releases up to v1.68.0 listened on every interface. An
+  upgraded install keeps what it had: when the UI or gateway container
+  publishes its port on every interface and `.env` (or
+  `deploy/.env.production`) does not set the variable, a manual
+  `./bin/update apply` and `./bin/install` write `FI_UI_BIND=` and/or
+  `FI_GATEWAY_BIND=` and say so. The empty value means every IPv4 and IPv6
+  interface; only an unset variable means `127.0.0.1`. They write `0.0.0.0` or
+  `::` instead when the port was published on IPv4 only or IPv6 only. Set both
+  to `127.0.0.1` afterwards to keep the UI and gateway to the host. Fresh
+  installs, and upgrades that run without those tools (a plain
+  `git pull && docker compose up -d`, an automatic update, or after
+  `docker compose down` removed the containers), get `127.0.0.1`: remote
   browsers and clients on `:3000` or `:8090` then get connection refused until
   `.env` sets `FI_UI_BIND=0.0.0.0` (and `FI_GATEWAY_BIND=0.0.0.0` if remote
   callers use the gateway on `:8090`) followed by `docker compose up -d`, or a
@@ -1637,11 +1722,68 @@ When you upgrade from an earlier release, note these changes:
     working. To keep the old behaviour, add `FI_UI_BIND=0.0.0.0` (and
     `FI_GATEWAY_BIND=0.0.0.0` for remote gateway callers) to
     `deploy/.env.production` before the `up`.
-  - **Security.** `0.0.0.0` publishes plain HTTP on every interface, and
-    Docker's published ports bypass host firewalls such as `ufw`. Restrict
-    the ports to your proxy (cloud firewall, security group or the
-    `DOCKER-USER` chain) and keep them off the internet, or leave the
+  - **Security.** `0.0.0.0` and an empty value publish plain HTTP on every
+    interface, and Docker's published ports bypass host firewalls such as
+    `ufw`. Restrict the ports to your proxy (cloud firewall, security group or
+    the `DOCKER-USER` chain) and keep them off the internet, or leave the
     variables unset and put the proxy on the host.
+- **The API accepts browsers only from your own addresses.** Releases up to
+  v1.68 accepted every web page while `CORS_ALLOWED_ORIGINS` was empty. Once
+  `FRONTEND_URL` or `APP_URL` names a public host, this one accepts only those
+  two addresses, `EXTRA_CSRF_ORIGINS` and the API's own; any other page gets
+  403 `Invalid origin`, and the browser reports a CORS error. Before you
+  upgrade, write `FRONTEND_URL` and `APP_URL` as full URLs
+  (`https://app.example.com`), exactly as people open the UI, and list any
+  second UI address in `EXTRA_CSRF_ORIGINS`. If other web pages call the API,
+  set `CORS_ALLOWED_ORIGINS` to their origins and the UI's own: that list
+  replaces the default. SDKs and servers are not affected.
+- **The Distributed UI image no longer runs as root.** `futureagi/frontend`
+  runs as uid 101 and listens on 8080 and 8443, not on 80 and 443. The shipped
+  Compose files are updated; an override of your own is not, and no tool checks
+  it for you.
+  - With your own certificate (`docker-compose.native-tls.yml`), run
+    `sudo chown 101:101 certs/dashboard/tls.key` before the upgrade: the UI
+    does not start while uid 101 cannot read the key. Your renewal job must
+    leave each new key readable by uid 101 too. Together with the upgrade, not
+    earlier, set `FRONTEND_HTTP_PORT` to `"8080"` and `FRONTEND_TLS_PORT` to
+    `"8443"` in the override, and publish `443:8443` instead of `443:443`. See
+    [Native HTTPS](deploy/README.md#native-https-for-the-gateway-and-dashboard-compose).
+  - Any other override or proxy container that uses port 80 of the `frontend`
+    service must use 8080.
+  - A `config.js` mounted from the host (read-only root filesystem) must belong
+    to uid 101 too, or the browser gets none of the `VITE_*` settings.
+- **Code evals run only in `code-executor`.** `CODE_EXECUTOR_LOCAL_FALLBACK`
+  has no effect any more: up to v1.68 it let Distributed run code evals inside
+  the backend and workers when `code-executor` could not be reached. If `.env`
+  turns it on, make sure `code-executor` runs before you upgrade. Without it,
+  every code eval fails with `Code executor unavailable`, built-in ones such as
+  Is JSON, Equals and Regex included, and so do Python-code dataset columns.
+  On Helm, `codeExecutor.localFallback=true` with the sandbox off is refused;
+  see the chart's
+  [UPGRADING.md](deploy/helm/futureagi/UPGRADING.md#code-executor-confinement-codeexecutorenabledtrue).
+- **Collector metrics need a token.** fi-collector's `/metrics`, and the
+  counters in its `/healthz` (port 9464), now require
+  `Authorization: Bearer <FI_COLLECTOR_ADMIN_TOKEN>`; without it `/metrics`
+  answers 401, and a Prometheus scrape job stops collecting. `./bin/install`
+  writes the token to `.env`; an install updated another way has none until you
+  add it. Helm generates it in `<release>-secrets` during the upgrade; to
+  choose it first, set `secrets.extra.FI_COLLECTOR_ADMIN_TOKEN`, or add the key
+  to the Secret named by `secrets.existingSecret`. Your scrape job can send the
+  header before the upgrade: earlier releases ignore it.
+- **Service provider error rate alerts measure providers with errors.** The
+  metric is now the share of providers that had at least one error, as the
+  alert pages describe it; v1.68 and earlier measured the share that had none.
+  Static alerts saved before v1.68 are converted and fire as before. Alerts
+  created on a v1.68 release keep their numbers and are now judged on the
+  share with errors, so one tuned to the values that release charted can fire
+  all the time or never: review their thresholds after the upgrade. The
+  migration prints how many there are, deleted ones included, on a line that
+  ends `already current, now read on the share with errors: <count>`, and no
+  such line when there are none.
+- **Hugging Face dataset imports use each organization's own key.**
+  `HUGGINGFACE_API_TOKEN` no longer has any effect. If `.env` sets it, save a
+  Hugging Face key under **Settings › AI Providers** in every organization
+  that imports gated or private datasets, before you upgrade.
 - An install with telemetry turned off sends nothing, no registration
   included. Earlier releases still sent one registration, without email
   addresses.
@@ -1663,6 +1805,23 @@ When you upgrade from an earlier release, note these changes:
   [`Code executor refused the request`](#code-evals-fail-with-code-executor-refused-the-request).
   Helm generates one in `<release>-secrets`; with
   `secrets.existingSecret`, add the key to that Secret.
+- Standalone code evals no longer have internet access by default. If yours
+  call an API or a webhook, set `CODE_EXECUTOR_ALLOW_NETWORK=true` in `.env`:
+  they then reach public addresses on ports 80 and 443; private addresses stay
+  blocked. See [Code evals and the sandbox](#code-evals-and-the-sandbox).
+- Distributed: upgrade fi-collector together with the backend. Use
+  `./bin/install`, or `docker compose up -d --build`: a plain
+  `docker compose up -d` keeps a fi-collector built from an earlier checkout.
+  If `.env` sets `FI_COLLECTOR_VERSION`, set it to this release first. An older
+  fi-collector refuses every trace with 401 once this release has encrypted the
+  API keys; ingestion works again as soon as this release's fi-collector runs.
+- Standalone installs that never set `INTEGRATION_ENCRYPTION_KEY` keep the key
+  the app stored on its data volume, `/data/.integration-encryption-key`.
+  `./bin/install` leaves `.env` without one and says so. Do not generate a new
+  key: to have it in `.env`, copy that file's content.
+- Standalone file storage (port 9005) refuses other containers. If your
+  reverse proxy runs in a container, see
+  [Opening the UI from another machine](#opening-the-ui-from-another-machine).
 - On Linux hosts with AppArmor, `code-executor` runs unprivileged under the
   `fa-code-executor` AppArmor profile. `./bin/install` loads it automatically,
   but existing Standalone installs that update via `./bin/update` do not run
@@ -1728,7 +1887,11 @@ came from running with your files (`./bin/update apply` also puts the version
 keys in `.env` back), and print the exact command below. Run the script, then
 re-run `./bin/update apply` or `./bin/install` (`.\bin\install.ps1`). Only a
 plain `docker compose up -d` does not check: it starts this release with object
-storage off until you run the script. An automatic update (enrolled with
+storage off until you run the script. On a Linux host with AppArmor, run
+`sudo bash bin/lib/sandbox-profile.sh --no-recreate` before that `up`: without
+the profile Docker cannot start `code-executor`, Compose then does not start
+the `app` container either, and nothing answers until the profile is loaded and
+you run `docker compose up -d` again. An automatic update (enrolled with
 `./bin/update setup --mode apply`) waits for every container to report
 healthy, which the app container does not while object storage is off, so
 the update fails its readiness check and the updater restores the backup it
@@ -1755,13 +1918,33 @@ when you have it:
 
 ```bash
 git fetch --tags && git checkout vX.Y.Z
+./bin/install        # prepares .env, the sandbox profile and the images, then
+                     # stops; the release you came from keeps running
 deploy/standalone/migrate-object-store --to-image futureagi/standalone:vX.Y.Z
-./bin/update apply        # or ./bin/install, as for any upgrade
+./bin/install        # starts this release
 ```
 
-The script stops the `app` container, and the app stays stopped until the
-migration is done (or until you go back, below); Postgres and ClickHouse keep
-running. It runs the MinIO that wrote your files with the keys it was created
+Keep that order: the script stops the app, so whatever is still missing then
+adds to the time the app is away. If you update with `./bin/update`, clear
+everything it asks for first, then move the files:
+
+```bash
+git fetch --tags && git checkout vX.Y.Z
+./bin/install --no-up -y                             # adds this release's settings to .env
+sudo bash bin/lib/sandbox-profile.sh --no-recreate   # Linux hosts with AppArmor
+./bin/update check                                   # must say "update available"
+deploy/standalone/migrate-object-store --to-image futureagi/standalone:vX.Y.Z
+./bin/update apply
+```
+
+`./bin/update apply` also refuses without a backup command
+(`FUTURE_AGI_UPDATE_BACKUP_COMMAND` in `update.conf`), which `check` does not
+report: set it before you run the script. If `check` says that signed updates
+are not available yet, use `./bin/install` instead.
+
+The script stops the `app` container, and the app stays stopped until you start
+this release; Postgres and ClickHouse keep running. It runs the MinIO that
+wrote your files with the keys it was created
 with, and lists every object, then runs this release's VersityGW next to it,
 copies every object with its content type and metadata, reads each copy back
 to check its size and sha256, lists the old store again to check that nothing
@@ -1787,23 +1970,33 @@ the app container. If you started the old release with other keys (a Compose
 override file, say), put them in `.env` as `MINIO_ROOT_USER` and
 `MINIO_ROOT_PASSWORD` for the migration.
 
-If a run stops before the rename (an error, a full disk, a reboot, Ctrl-C),
-keep the app stopped and run the same command again: it checks every object
-of the old store again, copies what is new or changed, drops what was deleted,
-and continues. A full disk stops the copy with a message, never with a swap:
-make room on the volume, then run the command again. To give up instead,
-start the release you came from again (`docker compose start app`):
-`/data/objects` is as MinIO left it, and a later run starts by checking every
-object again. Run after the migration, the script reports that the migration
-is done and changes nothing.
+If a run stops before the rename (an error, a full disk, Ctrl-C), the script
+starts the app container again, so the release you came from goes on serving.
+If `docker compose ps -a` shows it stopped, after a reboot say, start it
+yourself: `docker compose start app`. Then run the same command again when you
+are ready: it checks every object of the old store again, copies what is new or
+changed, drops what was deleted, and continues. A full disk stops the copy with
+a message, never with a swap: make room on the volume, then run the command
+again. Run after the migration, the script reports that the migration is done
+and changes nothing.
+
+To give up and stay on the earlier release, `/data/objects` is as MinIO left
+it, but two things are left to do. Check out the release you came from again
+(`git checkout v1.68.0`, for example) and set the version keys in `.env` back
+if you changed them: with this release's Compose files, the next
+`docker compose up -d` starts this release with object storage off. Then
+delete the `FI_COLLECTOR_ADMIN_TOKEN` line that `./bin/install` added to
+`.env`: with it, v1.68's app container never becomes healthy once it is
+recreated. A later run of the script starts by checking every object again.
 
 When it refuses (exit code 3), `/data/objects` is as MinIO left it and nothing
 is swapped in. Depending on how far the run got, the message says what did
-change: the app container is stopped (`docker compose start app` starts the
-release you came from again), and once the copy has started, `/data` belongs
-to the group of the new store's user (18061) with mode 0710, which the release
-you came from sets back to 0700 when it starts. The copy in `/data/objects-v2`
-and the records in `/data/objects-migration` stay for the next run.
+change: the app container was stopped (if it is not running again,
+`docker compose start app` starts the release you came from), and once the copy
+has started, `/data` belongs to the group of the new store's user (18061) with
+mode 0710, which the release you came from sets back to 0700 when it starts.
+The copy in `/data/objects-v2` and the records in `/data/objects-migration`
+stay for the next run.
 
 One run at a time: each run holds a lock file,
 `/data/objects-migration/lock` on the volume, naming the run, the Docker host
@@ -1838,19 +2031,39 @@ and checks that a sample public object is readable while a sample private
 object stays denied (refusing if the old policy cannot be expressed safely).
 Unfinished multipart uploads are not copied.
 
-To go back to the release you came from, put MinIO's files back first, then
-roll back as usual (`./bin/update rollback --yes`, or set the version in `.env`
-back and run `docker compose up -d`):
+To go back to the release you came from:
 
-```bash
-deploy/standalone/migrate-object-store --restore-legacy
-```
+1. While this release's compose files are still checked out, and once no
+   simulation, experiment or agent playground run is going on, run the
+   Standalone commands of [Roll back](deploy/update/README.md#roll-back) in
+   `deploy/update/README.md` ("Before rolling back a release that sealed
+   `OrgApiKey.secret_key` at rest"), in the order shown: the first two need the
+   running app, then the block stops it. Without them the earlier release
+   answers every trace with 401, cannot read saved secrets, leaves every voice
+   simulation waiting and cannot show a list of evaluators that holds a
+   decision tree.
+2. Put MinIO's files back:
+
+   ```bash
+   deploy/standalone/migrate-object-store --restore-legacy
+   ```
+
+3. Delete the `FI_COLLECTOR_ADMIN_TOKEN` line from `.env`, where
+   `./bin/install` added it for this release. With it, v1.68's collector
+   answers the container's own health check with 401, and the app container
+   never becomes healthy although the app works.
+4. Roll back as usual: `./bin/update rollback --yes` (it first prints the
+   `git checkout` that brings the earlier compose files back), or check out
+   the earlier release, set the version in `.env` back and run
+   `docker compose up -d`.
 
 After a swap that stopped part way (a reboot during the renames),
 `--restore-legacy` undoes that swap's renames instead: MinIO's files go back
 to `/data/objects` and the copy to `/data/objects-v2`, where a later run checks
 it again. Files uploaded after the migration are kept in
-`/data/objects.versity-post-migration`, not deleted. Do not start the earlier
+`/data/objects.versity-post-migration`, not deleted, but the app no longer opens
+them: they answer 404 on the earlier release, and still do after you upgrade
+again. Download the ones you need before you go back. Do not start the earlier
 release on the volume without `--restore-legacy`. Once this release has proven
 itself, free the space MinIO's files take (this cannot be undone):
 
@@ -1931,14 +2144,18 @@ for the two flags that follow it.
 **Agent provider keys.** Simulation agents now store their Vapi, Retell or
 Bland API key encrypted with `INTEGRATION_ENCRYPTION_KEY`. Keys saved before
 this release stay readable as they are. Once every service runs the new
-release, encrypt them (in Standalone, use `app` in place of `backend`):
+release, encrypt them:
 
 ```bash
+# Distributed
 docker compose exec -e SERVICE_TYPE=bootstrap -e STARTUP_DB_MUTATION_MODE=operator -e NO_STARTUP_DB_MUTATIONS=false backend python manage.py encrypt_agent_api_keys
+# Standalone: with the key the app keeps on its data volume when .env sets none
+docker compose exec -e SERVICE_TYPE=bootstrap -e STARTUP_DB_MUTATION_MODE=operator -e NO_STARTUP_DB_MUTATIONS=false app bash -c 'export INTEGRATION_ENCRYPTION_KEY="${INTEGRATION_ENCRYPTION_KEY:-$(cat /data/.integration-encryption-key)}"; exec python manage.py encrypt_agent_api_keys'
 ```
 
 Add `--dry-run` to only count the plaintext keys. The command is safe to run
-again and does nothing when every key is already encrypted. On Helm:
+again and does nothing when every key is already encrypted; it stops without
+changing anything when it finds no lasting encryption key. On Helm:
 `kubectl -n futureagi exec deploy/futureagi-backend -c backend -- env SERVICE_TYPE=bootstrap STARTUP_DB_MUTATION_MODE=operator NO_STARTUP_DB_MUTATIONS=false python manage.py encrypt_agent_api_keys`.
 Keep `INTEGRATION_ENCRYPTION_KEY` unchanged: a key encrypted with a lost
 value cannot be read back.
@@ -1946,13 +2163,23 @@ value cannot be read back.
 **Pinning versions.** In Standalone, `FUTURE_AGI_VERSION` tags the app image.
 In Distributed each image is versioned on its own: `FUTURE_AGI_VERSION` for
 the backend and workers, `FRONTEND_VERSION`, `AGENTCC_GATEWAY_VERSION`,
-`FI_COLLECTOR_VERSION`, `SERVING_VERSION`, `CODE_EXECUTOR_VERSION`. Bump the
-variable(s) in `.env`, then:
+`FI_COLLECTOR_VERSION`, `SERVING_VERSION`, `CODE_EXECUTOR_VERSION`. For a
+release that does not change the Compose layout, bump the variable(s) in `.env`,
+then:
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
+
+Changing only the image version is **not** a supported upgrade to a release
+that adds a new default service (such as `code-executor` in Standalone): an
+older `docker-compose.yml` will not start the new service and its feature will
+be unavailable. In Distributed the code executor of a release after v1.68 does
+not start under the Compose files of v1.68, which run it as `privileged` and
+follow `latest` while the version variables are empty. Update the checkout's
+compose files (`git pull` / `git checkout vX.Y.Z`) and run `./bin/install` (or
+`./bin/update` after checking out the release) instead.
 
 Downtime is about the time the app (or backend) takes to restart. In
 Standalone, the LLM gateway (port 8090) does not wait for the app's
@@ -1969,6 +2196,14 @@ To pin an exact image digest, use a `docker-compose.override.yml`,
 never `FUTURE_AGI_VERSION`; see [Verifying an image](https://docs.futureagi.com/docs/self-hosting/images#verifying-an-image).
 
 ### Upgrading to this release
+
+Changing only the image version (keeping an earlier `docker-compose.yml` and
+bumping `FUTURE_AGI_VERSION` alone, or using a retained-layout automatic update)
+is **not** a supported upgrade to this release: Standalone now runs
+`code-executor` as a default service, and an older compose file leaves it
+absent so Python code evaluations fail. Check out this release's compose files
+and update manually (`git pull && ./bin/install`, or `git checkout vX.Y.Z`
+before `./bin/update`).
 
 This release adds the trajectory item store to the ClickHouse schema and keeps
 it off. If you change no setting, the upgrade does the following:
@@ -2206,7 +2441,9 @@ copies. See ClickHouse's
 
 Distributed's MinIO can be mirrored to any S3 endpoint with `mc mirror`. In
 Standalone the stored files live in the `app-data` volume; back that volume up
-alongside Postgres.
+alongside Postgres. It also holds the key saved credentials are encrypted with
+(`/data/.integration-encryption-key`) when `.env` sets no
+`INTEGRATION_ENCRYPTION_KEY`: without it those credentials cannot be read.
 
 ### Trajectory item store: backup, restore and retention
 

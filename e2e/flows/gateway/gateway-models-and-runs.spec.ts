@@ -24,7 +24,7 @@ test(
       backendChecks: [
         "provider credential creation succeeds for the organization and exposes the seeded model on /agentcc/gateways/default/providers/",
         "missing /agentcc/managed-models/ route (404) does not fail the gateway Overview, Models, Model Detail, or Auto routing pages",
-        "request-logs read behind /dashboard/gateway/runs succeeds cleanly",
+        "the grouped runs read behind /dashboard/gateway/runs and the run_id read behind a run's page succeed cleanly",
       ],
     }),
   },
@@ -95,11 +95,18 @@ test(
       timeout: UI_READY,
     });
 
+    const runsRead = page.waitForResponse((response) =>
+      response.url().includes("/agentcc/request-logs/runs/"),
+    );
     await page.goto("/dashboard/gateway/runs", {
       waitUntil: "domcontentloaded",
     });
     await expect(
       page.getByRole("heading", { level: 1, name: "Runs" }),
+    ).toBeVisible({ timeout: UI_READY });
+    expect((await runsRead).status()).toBe(200);
+    await expect(
+      page.getByText("No agent runs in the last 24 hours"),
     ).toBeVisible({ timeout: UI_READY });
 
     await page.getByLabel("Open a run by id").fill(runId);

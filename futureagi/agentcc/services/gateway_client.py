@@ -526,13 +526,13 @@ class GatewayClient:
         result = self._request("POST", "/-/mcp/test", json_body=body, timeout=timeout)
         return result if isinstance(result, dict) else {}
 
-    def mcp_resources(self):
-        """Get all registered MCP resources."""
-        return self._request("GET", "/-/mcp/resources")
+    def mcp_resources(self, org_id):
+        """The resources an organization's MCP servers list."""
+        return self._request("GET", "/-/mcp/resources", params={"org_id": str(org_id)})
 
-    def mcp_prompts(self):
-        """Get all registered MCP prompts."""
-        return self._request("GET", "/-/mcp/prompts")
+    def mcp_prompts(self, org_id):
+        """The prompts an organization's MCP servers list."""
+        return self._request("GET", "/-/mcp/prompts", params={"org_id": str(org_id)})
 
     def mcp_read_resource(self, org_id, uri):
         """Read an MCP resource via the org-scoped admin endpoint."""
@@ -597,7 +597,8 @@ class GatewayClient:
                 status_code=503,
                 error_code="gateway_unavailable",
             )
-        url = f"{self.base_url}{path}"
+        target_base = self.admin_base_url if path.startswith("/-/") else self.base_url
+        url = f"{target_base}{path}"
         request_headers = self._headers()
         request_headers["X-Gateway-Admin-Token"] = self.admin_token
         for name, value in (headers or {}).items():

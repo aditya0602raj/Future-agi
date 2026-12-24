@@ -68,6 +68,7 @@ from agentcc.services.attribution_enrichment import (
     resolve_users,
     user_info_for,
 )
+from tfc.permissions.rbac import _is_workspace_bound_key
 from tfc.utils.api_contracts import validated_request
 
 _RECENT_CALLS_LIMIT = 50
@@ -461,13 +462,21 @@ def _annotate_analytics_fields(qs, personal_server_ids: set[str]):
         ),
     )
 
+    # The gateway sends the guardrail lists with every call, and leaves them
+    # empty also when it blocked the call: denied_by names what refused it. So
+    # an object with an empty "blocked" says nothing.
     guardrail_flagged_q = (
         Q(_gr_action__in=_GUARDRAIL_BLOCK_ACTIONS)
         | (
             Q(guardrail__has_key="blocked")
-            & ~Q(_gr_blocked_text__in=("", "false", "0"))
+            & ~Q(_gr_blocked_text__in=("", "false", "0", "[]"))
         )
-        | (Q(_outcome="denied") & Q(guardrail__isnull=False) & ~Q(guardrail={}))
+        | (
+            Q(_outcome="denied")
+            & Q(guardrail__isnull=False)
+            & ~Q(guardrail={})
+            & ~Q(guardrail__has_key="blocked")
+        )
     )
     is_block_q = (
         Q(_denied_by__in=_GUARDRAIL_DENIED_BY)
@@ -475,10 +484,11 @@ def _annotate_analytics_fields(qs, personal_server_ids: set[str]):
         | guardrail_flagged_q
     )
     is_success_q = Q(_outcome="success") & Q(is_error=False) & ~is_block_q
-    is_error_call_q = ~is_success_q & (
-        Q(_outcome__in=_ERROR_OUTCOMES)
-        | Q(is_error=True)
-        | (Q(_outcome="denied") & ~is_block_q)
+    # A refusal answered in band has is_error set too: a block is no error.
+    is_error_call_q = (
+        ~is_success_q
+        & ~is_block_q
+        & (Q(_outcome__in=_ERROR_OUTCOMES) | Q(is_error=True) | Q(_outcome="denied"))
     )
     is_managed_oauth_q = (
         Q(_billing_mode="managed")
@@ -528,6 +538,14 @@ def _annotate_analytics_fields(qs, personal_server_ids: set[str]):
             output_field=BooleanField(),
         ),
     )
+
+
+def filter_scope(org, qs, scope: str):
+    """The tool calls Analytics counts under ``scope`` (personal or workspace)."""
+    if org is None:
+        return qs
+    _, personal_server_ids = _load_org_mcp_hints(org, "")
+    return _annotate_analytics_fields(qs, personal_server_ids).filter(eff_scope=scope)
 
 
 def _apply_gateway_filter(qs, filter_gateway_id: str, gateway_match_ids: set[str]):
@@ -690,8 +708,11 @@ class MCPAnalyticsView(APIView):
                 ts_ms__lt=window_end_ms,
             )
         )
-        # Non-admin members may only see their own tool-call attribution.
-        if not may_change_gateway(request.user, org):
+        # Non-admin members, and a workspace-bound key whoever owns it, may only
+        # see their own tool-call attribution (as in views/mcp_tool_calls.py).
+        if _is_workspace_bound_key(request) or not may_change_gateway(
+            request.user, org
+        ):
             qs = qs.filter(user_id=str(request.user.pk))
         if filter_connector_id:
             qs = qs.filter(server_id=filter_connector_id)

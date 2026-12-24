@@ -996,8 +996,21 @@ func NewWithStartupContext(startup context.Context, cfg *config.Config, configPa
 	}
 
 	// Per-concern routes, each in its own routes_<concern>.go file.
+	// When a dedicated admin listener is configured, /-/ admin routes from
+	// stubs register on adminRouter so they are served on admin.listen_addr
+	// and never exposed on the public data-plane listener.
+	if adminRouter != router {
+		router.adminTarget = adminRouter
+	}
 	for _, rs := range routeStubs {
 		rs.register(s, router)
+	}
+	router.adminTarget = nil
+	// The internal service listener serves the main router, and managed
+	// eligibility is the one /-/ route its credential may call, so that route
+	// stays here too, for that credential only.
+	if adminRouter != router && cfg.Security.InternalListenAddr != "" {
+		router.Handle("POST", "/-/orgs/{org_id}/managed/eligibility", s.handleInternalManagedEligibility)
 	}
 	if s.mcp != nil {
 		s.mcp.SetSearchEmbeddingRoute(&mcpSearchEmbeddingRoute{handlers: handlers, admit: searchAdmission(redisClient)})
@@ -1299,6 +1312,7 @@ func NewWithStartupContext(startup context.Context, cfg *config.Config, configPa
 	s.configureInternalListener(handler)
 	if adminAddr != "" {
 		var adminHandler http.Handler = adminRouter
+		adminHandler = s.trustedAccountPoolAdminMiddleware(adminHandler)
 		adminHandler = middleware.Timeout(cfg.Server.MaxRequestTimeout)(adminHandler)
 		adminHandler = middleware.RequestID(adminHandler)
 		adminHandler = middleware.Recovery(adminHandler)
@@ -1882,6 +1896,9 @@ func (s *Server) configHandler(w http.ResponseWriter, r *http.Request) {
 			"enabled":                 cfg.MCP.Enabled,
 			"virtual_servers_enabled": cfg.MCP.VirtualServersEnabled,
 			"catalog_enabled":         cfg.MCP.CatalogEnabled,
+			"upstream_oauth_enabled":  cfg.MCP.UpstreamOAuthEnabled,
+			"client_oauth_enabled":    cfg.MCP.ClientOAuthEnabled,
+			"k2_apps_enabled":         cfg.MCP.K2AppsEnabled,
 			"managed_servers_count":   len(cfg.MCP.ManagedServers),
 		},
 		"tools": map[string]interface{}{
@@ -1975,12 +1992,11 @@ func (s *Server) submitBatchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	idempotencyKey := r.Header.Get(batchIdempotencyKeyHeader)
-	if idempotencyKey != "" && !validIdempotencyKey(idempotencyKey) {
+	if idempotencyKey != "" && !validBatchIdempotencyKey(idempotencyKey) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": fmt.Sprintf("%s must be printable ASCII of at most %d characters",
-				batchIdempotencyKeyHeader, batch.IdempotencyKeyMaxLen),
+			"error": batchIdempotencyKeyRule,
 		})
 		return
 	}
@@ -2154,6 +2170,26 @@ func writeBatchJSON(w http.ResponseWriter, resp map[string]interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	json.NewEncoder(w).Encode(resp)
+}
+
+// batchIdempotencyKeyRule is what a batch submit answers a key that
+// validBatchIdempotencyKey refuses.
+var batchIdempotencyKeyRule = fmt.Sprintf("%s must be printable ASCII of at most %d characters",
+	batchIdempotencyKeyHeader, batch.IdempotencyKeyMaxLen)
+
+// validBatchIdempotencyKey accepts a key of printable ASCII, at most
+// batch.IdempotencyKeyMaxLen bytes long. The service hooks take a narrower
+// set (validIdempotencyKey).
+func validBatchIdempotencyKey(key string) bool {
+	if len(key) > batch.IdempotencyKeyMaxLen {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		if key[i] < 0x20 || key[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // writeBatchNotFound is the one answer for a batch that does not exist and

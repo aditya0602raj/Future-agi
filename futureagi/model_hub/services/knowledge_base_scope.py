@@ -11,10 +11,11 @@ import json
 from uuid import UUID
 
 from django.core.exceptions import ValidationError
+from django.db.models import Exists, OuterRef, Q
 
 from accounts.models.workspace import Workspace
 from model_hub.models.choices import StatusType
-from model_hub.models.develop_dataset import KnowledgeBaseFile
+from model_hub.models.develop_dataset import Files, KnowledgeBaseFile
 from model_hub.utils.workspace_scope import workspace_filter
 
 
@@ -59,9 +60,30 @@ def scope_workspace(organization_id, workspace_id):
         return None
 
 
-def knowledge_base_files_for_scope(organization_id, workspace_id):
-    """Return the live knowledge bases usable from a stored scope."""
-    workspace = scope_workspace(organization_id, workspace_id)
+def knowledge_base_files_for_scope(
+    organization_id, workspace_id, *, organization_wide: bool = False
+):
+    """Return the live knowledge bases usable from a stored scope.
+
+    When ``workspace_id`` is absent and ``organization_wide`` is true (for an
+    explicit organization-wide caller such as Falcon with no workspace), every
+    live knowledge base of the organization is included. Otherwise a missing
+    workspace resolves through the organization's active default workspace.
+    """
+    org_id = getattr(organization_id, "pk", organization_id)
+    ws_id = getattr(workspace_id, "pk", workspace_id)
+    if organization_wide and not ws_id:
+        if not org_id:
+            return KnowledgeBaseFile.no_workspace_objects.none()
+        try:
+            org_uuid = org_id if isinstance(org_id, UUID) else UUID(str(org_id))
+        except (TypeError, ValueError):
+            return KnowledgeBaseFile.no_workspace_objects.none()
+        return KnowledgeBaseFile.no_workspace_objects.filter(
+            organization_id=org_uuid,
+            deleted=False,
+        )
+    workspace = scope_workspace(org_id, ws_id)
     if workspace is None:
         return KnowledgeBaseFile.no_workspace_objects.none()
     return KnowledgeBaseFile.no_workspace_objects.filter(
@@ -71,12 +93,18 @@ def knowledge_base_files_for_scope(organization_id, workspace_id):
     )
 
 
-def resolve_scoped_knowledge_base(kb_id, *, organization_id, workspace_id):
+def resolve_scoped_knowledge_base(
+    kb_id, *, organization_id, workspace_id, organization_wide: bool = False
+):
     """Return knowledge base ``kb_id`` if the stored scope can use it.
 
     Raises ``KnowledgeBaseUnavailable`` otherwise.
     """
-    queryset = knowledge_base_files_for_scope(organization_id, workspace_id)
+    queryset = knowledge_base_files_for_scope(
+        organization_id,
+        workspace_id,
+        organization_wide=organization_wide,
+    )
     kb = queryset.filter(pk=_reference_id(kb_id)).first()
     if kb is None:
         raise KnowledgeBaseUnavailable()
@@ -91,6 +119,28 @@ def knowledge_base_has_indexed_content(kb: KnowledgeBaseFile) -> bool:
     return kb.status in (
         StatusType.COMPLETED.value,
         StatusType.PARTIAL_COMPLETED.value,
+    )
+
+
+def with_indexed_content(knowledge_bases):
+    """Keep the rows that ``knowledge_base_has_indexed_content`` accepts."""
+    active_files = Files.objects.filter(
+        knowledge_base_files=OuterRef("pk"), deleted=False
+    )
+    return knowledge_bases.annotate(
+        _has_files=Exists(active_files),
+        _has_indexed_file=Exists(
+            active_files.filter(status=StatusType.COMPLETED.value)
+        ),
+    ).filter(
+        Q(_has_indexed_file=True)
+        | Q(
+            _has_files=False,
+            status__in=[
+                StatusType.COMPLETED.value,
+                StatusType.PARTIAL_COMPLETED.value,
+            ],
+        )
     )
 
 
@@ -154,45 +204,38 @@ def _extract_kb_list_entries(value: object) -> list[object]:
     return [value]
 
 
-def _collect_uuid_input_refs(
-    value: object,
-    refs: list[object],
-    depth: int = 0,
-) -> None:
-    if depth > 4 or value is None:
-        return
+def _input_uuid(value: object) -> UUID | None:
     if isinstance(value, UUID):
-        refs.append(value)
-        return
-    if isinstance(value, dict):
-        for nested in value.values():
-            _collect_uuid_input_refs(nested, refs, depth + 1)
-        return
-    if isinstance(value, list | tuple | set):
-        for item in value:
-            _collect_uuid_input_refs(item, refs, depth + 1)
-        return
+        return value
     if not isinstance(value, str):
-        return
-
-    candidate = value
-    if len(candidate) >= 2 and candidate.startswith('"') and candidate.endswith('"'):
-        candidate = candidate[1:-1]
-
+        return None
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        value = value[1:-1]
     try:
-        refs.append(UUID(candidate))
-        return
+        return UUID(value)
     except ValueError:
-        pass
+        return None
 
-    stripped = value.strip()
-    if stripped.startswith("[") and stripped.endswith("]"):
+
+def _uuid_input_refs(value: object) -> list[UUID]:
+    """The ids the deterministic evaluator reads as knowledge bases in one input.
+
+    The same rule as ``detect_input_type``: an id on its own, or a list (native
+    or JSON) of nothing but ids. An id inside other data, such as a message or
+    a retrieved document, is part of the text to judge.
+    """
+    ref = _input_uuid(value)
+    if ref is not None:
+        return [ref]
+    if isinstance(value, str) and value.strip().startswith("["):
         try:
-            parsed = json.loads(stripped)
-        except (json.JSONDecodeError, TypeError):
-            return
-        if isinstance(parsed, list) and parsed:
-            _collect_uuid_input_refs(parsed, refs, depth + 1)
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return []
+    if not isinstance(value, list):
+        return []
+    refs = [item_ref for item in value if (item_ref := _input_uuid(item)) is not None]
+    return refs if len(refs) == len(value) else []
 
 
 def extract_requested_knowledge_base_ids(
@@ -202,8 +245,12 @@ def extract_requested_knowledge_base_ids(
     inputs: object = None,
     input_data_types: object = None,
     detect_uuid_inputs: bool = False,
+    batched_inputs: bool = False,
 ) -> list[object]:
-    """Collect every knowledge base identifier referenced in a run payload."""
+    """Collect every knowledge base identifier referenced in a run payload.
+
+    With ``batched_inputs``, each element of a list input is one run's value.
+    """
     refs: list[object] = []
     if kb_id is not None and kb_id != "":
         refs.append(kb_id)
@@ -252,7 +299,10 @@ def extract_requested_knowledge_base_ids(
                 refs.append(val)
 
     if detect_uuid_inputs and isinstance(inputs, dict):
-        _collect_uuid_input_refs(inputs, refs)
+        for value in inputs.values():
+            batched = batched_inputs and isinstance(value, list)
+            for item in value if batched else [value]:
+                refs.extend(_uuid_input_refs(item))
 
     return refs
 
@@ -266,6 +316,7 @@ def validate_scoped_knowledge_bases(
     inputs: object = None,
     input_data_types: object = None,
     detect_uuid_inputs: bool = False,
+    batched_inputs: bool = False,
     require_workspace: bool = False,
 ) -> list[KnowledgeBaseFile]:
     """Verify every requested KB is live and usable from the given scope.
@@ -280,6 +331,7 @@ def validate_scoped_knowledge_bases(
         inputs=inputs,
         input_data_types=input_data_types,
         detect_uuid_inputs=detect_uuid_inputs,
+        batched_inputs=batched_inputs,
     )
     if not refs:
         return []

@@ -3,7 +3,9 @@ auto-reload arming/events/intents, idempotency, and cross-org isolation."""
 
 from __future__ import annotations
 
+import sys
 from decimal import Decimal
+from types import ModuleType
 
 import pytest
 from django.db import IntegrityError, transaction
@@ -176,6 +178,24 @@ def test_auto_reload_intent_single_nonterminal_constraint():
     )
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, False), ("", False), (" ", False), ("false", False), ("true", True)],
+)
+def test_auto_reload_is_off_until_an_operator_turns_it_on(monkeypatch, value, expected):
+    """Having the Cloud auto top-up runner installed does not start charging
+    saved cards."""
+    runner = "ee.cloud.billing.managed_auto_topup"
+    monkeypatch.setitem(sys.modules, runner, ModuleType(runner))
+    if value is None:
+        monkeypatch.delenv("BILLING_V2_AUTO_RELOAD_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("BILLING_V2_AUTO_RELOAD_ENABLED", value)
+
+    with override_settings(AUTO_RELOAD_AVAILABLE=None):
+        assert managed_credits._default_auto_reload_available() is expected
+
+
 @pytest.mark.django_db
 def test_auto_reload_availability_override_and_console_routes():
     org, ws, owner = _make_org_user("console-a", Level.OWNER)
@@ -209,6 +229,35 @@ def test_auto_reload_availability_override_and_console_routes():
     assert anon.post(
         "/agentcc/managed-credits/auto-reload/trigger/", {}, format="json"
     ).status_code in (401, 403)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("installed", "key", "refused", "can_buy"),
+    [
+        (True, "sk_test_x", False, True),
+        (True, "sk_test_x", True, False),
+        (True, "", False, False),
+        (False, "sk_test_x", False, False),
+    ],
+)
+def test_summary_offers_credits_only_where_checkout_would_open(
+    monkeypatch, settings, installed, key, refused, can_buy
+):
+    org, _, _ = _make_org_user("buy-a", Level.OWNER)
+    settings.STRIPE_SECRET_KEY = key
+    monkeypatch.setattr(managed_credits, "_billing_available", lambda: installed)
+    monkeypatch.setattr(checkout_verification, "live_checkout_refused", lambda: refused)
+    monkeypatch.setattr(
+        managed_credits, "_gateway_account", lambda _org: (None, "unreachable")
+    )
+    monkeypatch.setattr(managed_credits, "_balance_exhausted", lambda _org: True)
+
+    summary = managed_credits.credit_summary(managed_credits._ledger(), org)
+
+    assert summary["billing_available"] is can_buy
+    # The balance stays on the page where credits cannot be bought.
+    assert summary["wallet_enabled"] is installed
 
 
 @pytest.mark.django_db

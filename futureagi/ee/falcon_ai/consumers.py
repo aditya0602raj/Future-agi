@@ -1492,6 +1492,9 @@ class FalconAIConsumer(MemberSocketMixin, AsyncJsonWebsocketConsumer):
             # Build ToolContext. Only the organization id of a bound
             # credential is passed on, never the credential.
             auth_scope = (getattr(self, "scope", None) or {}).get("auth_scope")
+            organization_wide = (
+                self.workspace is None and await self._has_global_workspace_access()
+            )
             tool_context = ToolContext(
                 user=self.user,
                 organization=self.organization,
@@ -1500,27 +1503,18 @@ class FalconAIConsumer(MemberSocketMixin, AsyncJsonWebsocketConsumer):
                     auth_scope.org_id if auth_scope is not None else None
                 ),
                 support_session=bool(getattr(self, "scope", {}).get("support_session")),
+                organization_wide=organization_wide,
             )
             cast(Any, tool_context).interactive_falcon_socket = True
 
             # Resolve skill from DB if skill_id provided
             skill = None
             if skill_id:
-                from django.db.models import Q
+                from ee.falcon_ai.views_skills import usable_skill
 
-                from ee.falcon_ai.models import Skill
-                from ee.falcon_ai.views_skills import models_workspace_filter
-
-                skills = Skill.no_workspace_objects.filter(
-                    Q(organization=self.organization)
-                    | Q(organization__isnull=True, is_builtin=True),
-                    id=skill_id,
-                    is_active=True,
+                skill = await database_sync_to_async(usable_skill)(
+                    self.organization, self.workspace, skill_id
                 )
-                # Same workspace scope as the skills REST endpoints.
-                if self.workspace:
-                    skills = skills.filter(models_workspace_filter(self.workspace))
-                skill = await database_sync_to_async(skills.first)()
 
             # If files attached or links fetched, enclose external content in a
             # per-turn random nonce block (sent to the LLM, not saved in DB).
@@ -1624,6 +1618,8 @@ class FalconAIConsumer(MemberSocketMixin, AsyncJsonWebsocketConsumer):
                 }
                 if has_outside_context:
                     run_kwargs["initial_outside_content"] = True
+                    # A "yes" or "no" inside a file answers nothing.
+                    run_kwargs["typed_message"] = user_message_content or ""
                 result = await agent.run(**run_kwargs)
             except asyncio.CancelledError:
                 if (
@@ -2637,6 +2633,9 @@ class FalconAIConsumer(MemberSocketMixin, AsyncJsonWebsocketConsumer):
             from agentic_eval.core_evals.fi_utils.token_count_helper import (
                 calculate_total_cost,
             )
+            from agentic_eval.core_evals.run_prompt.model_pricing import (
+                platform_model_cost,
+            )
 
             cost_result = calculate_total_cost(
                 model_used,
@@ -2664,6 +2663,9 @@ class FalconAIConsumer(MemberSocketMixin, AsyncJsonWebsocketConsumer):
                     output_tokens=output_tokens,
                     fallback_cost_usd=actual_cost_usd,
                 )
+            # Gateway and catalogue give today's price; PLATFORM_AI_PRICES_AT may
+            # hold ours.
+            actual_cost_usd = platform_model_cost(model_used, actual_cost_usd)
 
             config = BillingConfig.get()
             credits = config.calculate_ai_credits(actual_cost_usd)

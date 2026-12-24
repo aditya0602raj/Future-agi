@@ -26,9 +26,7 @@ from model_hub.models.experiments import (
 from model_hub.models.run_prompt import UserResponseSchema
 from model_hub.models.tts_voices import TTSVoice
 from model_hub.services.column_service import create_experiment_column
-from model_hub.services.experiment_config_resolver import (
-    DEFAULT_EXPERIMENT_TEMPLATE_FORMAT,
-)
+from model_hub.services.experiment_config_resolver import experiment_template_format
 from model_hub.services.experiment_tools import experiment_tools
 from model_hub.services.experiment_utils import is_experiment_cancelled
 from model_hub.services.row_failures import (
@@ -1526,10 +1524,10 @@ class ExperimentRunner:
                     row.id,
                     column.id,
                     model_name=model,
-                    # Legacy configs without a format use the experiment
-                    # default. Cell values are inserted as written.
-                    template_format=model_config.get("template_format")
-                    or DEFAULT_EXPERIMENT_TEMPLATE_FORMAT,
+                    # Cell values are inserted as written.
+                    template_format=experiment_template_format(
+                        model_config, self.experiment
+                    ),
                     escape_mustache=False,
                 )
                 if output_format != "audio":
@@ -2924,23 +2922,8 @@ class _NativeGraphRecorder:
                         AGENT_STEP_FAILED_MESSAGE,
                         AGENT_STEP_FAILED,
                     )
-        if not node.ref_graph_version_id and not interrupted and status != "SKIPPED":
-            self.guard()
-            from tfc.temporal.agent_playground.activities import _call_sinks_safe
-
-            _call_sinks_safe(
-                (node.config or {}).get("_output_sinks", []),
-                node_id=str(node_id),
-                node_name=node.name,
-                template_name=node.node_template.name if node.node_template_id else "",
-                inputs=inputs,
-                outputs=outputs,
-                status=status,
-                metadata={
-                    "graph_execution_id": str(execution_id),
-                    **({"error": error} if error else {}),
-                },
-            )
+        # Members write a node's config, so a sink named there is never called.
+        # seal() writes the output cells, to the columns pinned in the plan.
         with self.locked():
             if status == "SUCCESS":
                 routed = route_node_outputs(
@@ -3739,8 +3722,7 @@ def _process_native_prompt_row(row_id, column_id, dataset_id, experiment_id, con
                     item.input["values"],
                     context["columns"],
                     config["model"],
-                    configuration.get("template_format")
-                    or DEFAULT_EXPERIMENT_TEMPLATE_FORMAT,
+                    experiment_template_format(configuration, experiment),
                 )
                 if config and not eval_only
                 else messages
@@ -4109,10 +4091,8 @@ def _process_row_impl(
                 row_id,
                 column_id,
                 model_name=model,
-                # Legacy configs without a format use the experiment default.
                 # Cell values are inserted as written.
-                template_format=model_config.get("template_format")
-                or DEFAULT_EXPERIMENT_TEMPLATE_FORMAT,
+                template_format=experiment_template_format(model_config, experiment),
                 escape_mustache=False,
             )
             if output_format != "audio":

@@ -71,6 +71,7 @@ from simulate.services.hosted_harness import (
     canonical_json_bytes,
     create_hosted_job,
     next_run_cycle,
+    revoke_prior_attempt_credentials,
 )
 from simulate.services.hosted_harness_validation import validate_jsonb_strings
 from simulate.services.hosted_runner import TARGET_API_KEY_ENV
@@ -158,8 +159,12 @@ BINDING_PROOF_PATH = "/work/binding-proof.json"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
-def _error(code: str, message: str, status_code: int = 400) -> HostedHarnessError:
-    return HostedHarnessError(code, message, status_code=status_code)
+def _error(
+    code: str, message: str, status_code: int = 400, *, retryable: bool = False
+) -> HostedHarnessError:
+    return HostedHarnessError(
+        code, message, status_code=status_code, retryable=retryable
+    )
 
 
 def _hex(digest: str) -> str:
@@ -2232,7 +2237,13 @@ def connected_agent_connection(
             or stored.get("api_key")
             or ""
         ).strip()
-        if not api_key:
+        from simulate.services.agent_definition import moves_endpoint
+
+        # The row and the agent hold the key typed for the agent's current URL. A
+        # version that pins another host must not send it there.
+        current_url = str(getattr(definition, "websocket_url", "") or "").strip()
+        same_host = not moves_endpoint(current_url, config["url"])
+        if not api_key and same_host:
             from simulate.services.voice_binding import MARKER
 
             row = _own_provider_row(agent_version.id)
@@ -2254,7 +2265,7 @@ def connected_agent_connection(
                     or row_values.get("VAPI_API_KEY")
                     or ""
                 ).strip()
-        if not api_key:
+        if not api_key and same_host:
             api_key = str(getattr(definition, "api_key", "") or "").strip()
         if api_key:
             secret_values[ADAPTATION_TARGET_KEY_ENV] = api_key
@@ -3844,6 +3855,16 @@ def recoverable_customization(job: HostedHarnessJob, conversation: Any = None) -
     return bool(conversation and conversation.latest_workspace_object_key)
 
 
+def continuable_customization(job: HostedHarnessJob, conversation: Any = None) -> bool:
+    """Whether a customization copy can be continued: paused on an unanswered question
+    (PARKED with a stored checkpoint) or timed out after saving its approved workspace."""
+    if customization_of(job) is None or job.deleted or job.cancel_requested_at:
+        return False
+    if job.state == HostedHarnessJob.State.PARKED:
+        return parked_checkpoint(job) is not None
+    return recoverable_customization(job, conversation)
+
+
 def continue_customization(job: HostedHarnessJob) -> tuple[HostedHarnessJob, bool]:
     """Resume a paused or checkpointed timed-out copy; an already queued copy is idempotent."""
     stale_parked_key: str | None = None
@@ -3865,6 +3886,7 @@ def continue_customization(job: HostedHarnessJob) -> tuple[HostedHarnessJob, boo
                 "customization_still_stopping",
                 "This copy is still stopping. Try again in a moment.",
                 409,
+                retryable=True,
             )
         payload = dict(locked.payload)
         metadata = dict(payload.get("metadata") or {})
@@ -3881,6 +3903,7 @@ def continue_customization(job: HostedHarnessJob) -> tuple[HostedHarnessJob, boo
             metadata.pop("customization_parked", None)
             if previous_key and previous_key != resume_key:
                 stale_parked_key = str(previous_key)
+        revoke_prior_attempt_credentials(locked)
         metadata["design"] = {**metadata["design"], "resume_from": str(locked.id)}
         # The resumed design gets the infrastructure retry budget of a new copy.
         metadata.update(next_run_cycle(locked))

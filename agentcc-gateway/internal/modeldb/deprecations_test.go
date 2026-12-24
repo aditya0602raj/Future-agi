@@ -300,31 +300,9 @@ func TestParseDeprecationsRefusesBadEntries(t *testing.T) {
 	}
 }
 
-func TestShutdownOpenAIRetiredTextModels(t *testing.T) {
+func TestShutdownAzureRetiredTextModels(t *testing.T) {
 	cal := loadCalendar(t)
 	after := day("2026-12-16T00:00:00Z")
-	before := day("2026-12-10T23:59:59Z")
-
-	for _, tc := range []struct{ model, replacement string }{
-		{"gpt-5", "gpt-6.2-sol"},
-		{"gpt-5-2025-08-07", "gpt-6.2-sol"},
-		{"gpt-5-mini", "gpt-6.1-terra"},
-		{"gpt-5-mini-2025-08-07", "gpt-6.1-terra"},
-		{"gpt-5-nano", "gpt-6-luna"},
-		{"gpt-5-nano-2025-08-07", "gpt-6-luna"},
-		{"gpt-5-pro", "gpt-6.2-sol"},
-		{"o3", "gpt-6.2-sol"},
-		{"o3-2025-04-16", "gpt-6.2-sol"},
-		{"o3-pro", "gpt-6.2-sol"},
-	} {
-		if _, gone := cal.ShutDown("openai", tc.model, before); gone {
-			t.Errorf("%s refused on %s before 2026-12-11", tc.model, before.Format(time.DateOnly))
-		}
-		d, gone := cal.ShutDown("openai", tc.model, after)
-		if !gone || d.ShutdownDate != "2026-12-11" || d.Replacement != tc.replacement {
-			t.Errorf("ShutDown(openai, %s, %s) = (%+v, %t), want 2026-12-11 -> %s", tc.model, after.Format(time.DateOnly), d, gone, tc.replacement)
-		}
-	}
 
 	// Azure retains gpt-5 text models into 2027; OpenAI shutdown dates must not refuse Azure routes today.
 	for _, tc := range []struct{ model, shutdownDate, replacement string }{
@@ -354,6 +332,33 @@ func TestShutdownOpenAIRetiredTextModels(t *testing.T) {
 	for _, current := range []string{"gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.4", "gpt-5.4-mini"} {
 		if d, gone := cal.ShutDown("openai", current, after); gone {
 			t.Errorf("%s unexpectedly refused: %+v", current, d)
+		}
+	}
+}
+
+// OpenAI shut these text models down on 2026-12-11. The calendar does not say
+// so: a provider of type "openai" may as well be a reseller or a customer's
+// proxy that still serves them, and a refusal would come before the caller's
+// fallback models. An entry without a host holds everywhere, so no text model
+// may have one.
+func TestNoTextModelIsRefusedOnOpenAIsDate(t *testing.T) {
+	cal := loadCalendar(t)
+	now := day("2026-12-31T00:00:00Z")
+	for _, model := range []string{
+		"gpt-5", "gpt-5-2025-08-07", "gpt-5-mini", "gpt-5-mini-2025-08-07", "gpt-5-nano", "gpt-5-nano-2025-08-07",
+		"gpt-5-pro", "gpt-5-pro-2025-10-06", "o3", "o3-2025-04-16", "o3-pro", "o3-pro-2025-06-10", "codestral-2508",
+	} {
+		for _, host := range []string{"openai", "azure", "anthropic", "openrouter", "vercel", ""} {
+			for _, name := range []string{model, "openai/" + model} {
+				if d, gone := cal.ShutDown(host, name, now); gone {
+					t.Errorf("%s refused on host %q: %s", name, host, d.Reason())
+				}
+			}
+		}
+	}
+	for key := range cal.byKey {
+		if !strings.Contains(key, "/") && !strings.Contains(key, "image") && !strings.HasPrefix(key, "dall-e") {
+			t.Errorf("%s is a text model entered without the host that retires it", key)
 		}
 	}
 }

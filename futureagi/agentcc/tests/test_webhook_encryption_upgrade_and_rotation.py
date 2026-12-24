@@ -1,4 +1,4 @@
-"""Upgrade-safe dual-read/dual-write and key-rotation coverage for AgentccWebhook."""
+"""Upgrade-safe dual-read, encrypted-only writes and key-rotation coverage for AgentccWebhook."""
 
 import hashlib
 import hmac
@@ -98,7 +98,9 @@ def test_legacy_plaintext_webhook_delivers_zero_dropped_events_during_upgrade(
     assert call_kwargs["headers"]["X-Agentcc-Signature"] == f"sha256={expected_sig}"
 
 
-def test_create_and_update_dual_write_and_encrypt_credentials(organization, key_pair):
+def test_create_and_update_encrypt_credentials_without_clear_copies(
+    organization, key_pair
+):
     old_key, _ = key_pair
     with override_settings(
         INTEGRATION_ENCRYPTION_KEY=old_key,
@@ -119,8 +121,9 @@ def test_create_and_update_dual_write_and_encrypt_credentials(organization, key_
         assert hook.credential_storage_version == codec.STORAGE_VERSION
         assert bytes(hook.encrypted_headers)
         assert bytes(hook.encrypted_secret)
-        assert hook.headers == {"X-Api-Key": "tok-1"}
-        assert hook.secret == "sig-1"
+        # Nothing is saved in clear text.
+        assert hook.headers == {}
+        assert hook.secret == ""
         assert is_legacy_plaintext_row(hook) is False
 
         assert masked_headers(hook) == {"X-Api-Key": MASKED_SECRET}
@@ -174,6 +177,65 @@ def test_legacy_row_transitions_cleanly_to_encrypted_on_update(organization, key
         material = load_delivery_material(updated)
         assert material.headers == {"Authorization": "Bearer plain", "X-New": "val"}
         assert material.secret == "old-plain-secret"
+        # The clear copies are blanked once the row reads from encrypted storage.
+        assert updated.headers == {}
+        assert updated.secret == ""
+
+
+def test_while_an_older_release_may_run_writes_keep_the_columns_it_delivers_from(
+    organization, key_pair
+):
+    old_key, _ = key_pair
+    headers = {"Authorization": "Bearer plain"}
+    keys = {
+        "INTEGRATION_ENCRYPTION_KEY": old_key,
+        "INTEGRATION_ENCRYPTION_KEYS": "",
+        "INTEGRATION_ENCRYPTION_PREVIOUS_KEYS": "",
+    }
+    with override_settings(**keys, FI_MODEL_HUB_CREDENTIAL_WRITE_FERNET=False):
+        created = create_webhook(
+            {
+                "organization": organization,
+                "name": "made-in-the-rollout",
+                "url": "https://hooks.example.com/new",
+                "headers": headers,
+                "secret": "sig-1",
+                "events": ["request.completed"],
+            }
+        )
+        old = AgentccWebhook.objects.create(
+            organization=organization,
+            name="edited-in-the-rollout",
+            url="https://hooks.example.com/old",
+            secret="sig-1",
+            headers=headers,
+            events=["request.completed"],
+        )
+        # The edit page sends the masked headers with every change.
+        update_webhook(
+            old, {"name": "renamed", "headers": {"Authorization": MASKED_SECRET}}
+        )
+        for hook in (created, old):
+            hook.refresh_from_db()
+            # v1.68.0 reads these two columns only.
+            assert (hook.headers, hook.secret) == (headers, "sig-1")
+            # This release reads the encrypted ones.
+            assert hook.credential_storage_version == codec.STORAGE_VERSION
+            material = load_delivery_material(hook)
+            assert (material.headers, material.secret) == (headers, "sig-1")
+
+        update_webhook(created, {"secret": "sig-2"})
+        created.refresh_from_db()
+        assert (created.headers, created.secret) == (headers, "sig-2")
+        assert load_delivery_material(created).secret == "sig-2"
+
+    # Without the setting, the next change of a credential drops the clear copy.
+    with override_settings(**keys):
+        update_webhook(created, {"secret": "sig-3"})
+        created.refresh_from_db()
+        assert (created.headers, created.secret) == ({}, "")
+        material = load_delivery_material(created)
+        assert (material.headers, material.secret) == (headers, "sig-3")
 
 
 def test_corrupted_encrypted_row_fails_closed_without_plaintext_fallback(

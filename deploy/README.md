@@ -238,14 +238,17 @@ after step 1, between `apply --stage` and `apply` (see
 # Stop the span writers first (recommended): the collector and the services
 # that ingest traces. $COMPOSE is defined in the first-install steps above.
 $COMPOSE stop fi-collector backend worker worker-trace-ingestion
-$COMPOSE run --rm \
+# Keep --no-deps here: without it Compose repeats the PostgreSQL schema job
+# before every command while the API is stopped. The databases and PeerDB must
+# still be running; if you stopped them as well, start them first.
+$COMPOSE run --rm --no-deps \
   clickhouse-native-bootstrap --phase native --apply
-$COMPOSE run --rm \
+$COMPOSE run --rm --no-deps \
   clickhouse-native-bootstrap --phase native   # expect "ready": true
 # The CDC upgrades: waits for the PeerDB mirrors, then applies them.
-$COMPOSE run --rm \
+$COMPOSE run --rm --no-deps \
   clickhouse-cdc-bootstrap --phase cdc --apply --wait-for-mirrors --timeout 900
-$COMPOSE run --rm \
+$COMPOSE run --rm --no-deps \
   clickhouse-cdc-bootstrap --phase cdc --wait-for-mirrors --timeout 900
 # expect "ready": true from the last command
 # Then restart: ./bin/update --production apply, or, for a manual update
@@ -298,8 +301,14 @@ notice. This does not disable actual filtering over the source records.
 `query_complete: true` means the requested index page was read successfully, not
 that all retained history has been indexed. The API keeps `query_exact: false`;
 an empty page or exhausted cursor is not backfill-completion evidence. Pickers
-do not probe source spans, infer coverage from the oldest observation, or require
+read source spans only to decide whether an indexed value may be shown, so a value
+held by deleted spans alone is left out for text, numbers and models. They do not
+search spans for values, infer coverage from the oldest observation, or require
 an arrival-time index. Actual catalog read failures still return errors.
+
+Deleting a trace or span does not remove its values from the indexes, so they can
+still be suggested. A value that holds a URL is checked against the stored spans
+each time it is read, and is left out once the spans that hold it are deleted.
 
 Run the span backfill for each project over your retention window before you rely
 on the new pickers.
@@ -353,7 +362,13 @@ publication receipts deliberately report `consumer_visibility_verified: false`.
 Resuming with the same `--checkpoint` is safe; a checkpoint written by an older
 oldest-first build is rejected rather than resumed in the wrong direction.
 
-A fresh install needs none of this: there is no history to recover.
+A fresh install needs none of this for spans sent to the collector: there is no
+history to recover. Spans the backend stores itself, created through the REST span
+endpoints (one by one or in bulk) or sent to the Langfuse-compatible ingestion
+endpoint, do not pass through the collector, so the indexes never see them. They
+can be filtered as usual. To have their attributes suggested, run the same
+backfill for those projects, and run it again, with a new checkpoint file, for the
+time range of later spans.
 
 ### Saved tags (041, off by default)
 
@@ -362,15 +377,19 @@ Tag edits in Observe can be kept in their own ClickHouse table, `saved_tags`
 or trace that exists only in ClickHouse can be tagged too. The backend uses the
 table only while `FI_SAVED_TAGS_ENABLED=true` (set it on the backend and worker
 services alike). It is off by default, and while it
-is off no reader queries the table and both tag endpoints edit Postgres only, as
-in earlier releases.
+is off no reader queries the table. A tag edit then goes to Postgres, and for a
+trace that exists only in ClickHouse to the trace's own row in `traces`: names
+only, and a later batch of the same trace resets them. A span that exists only in
+ClickHouse can't be tagged while the flag is off.
 
 Create the table before you turn the flag on:
 
 - **Standalone and Helm (OSS bootstrap):** the native bootstrap creates the empty
   `saved_tags` table, also on an install that already holds spans.
 - **Any other ClickHouse (hosted, or a cluster you manage):** no migration creates
-  it. Apply 041 alone, on every replica the backend reads:
+  it. Apply 041 alone, on every replica the backend reads, as a one-off process
+  with `SERVICE_TYPE=bootstrap STARTUP_DB_MUTATION_MODE=operator NO_STARTUP_DB_MUTATIONS=false`
+  in its environment (an ordinary backend process refuses the command):
 
 ```bash
 # single node
@@ -414,10 +433,12 @@ optionally lowers its deliberation (for example `minimal`) where the model suppo
 
 Each hosted sandbox launch first mints its own short-lived gateway key through
 `AGENTCC_ADMIN_TOKEN`: scoped to the run's models, capped in spend, and revoked when the run
-ends. `AGENTCC_REQUIRE_EPHEMERAL_SANDBOX_KEY` decides what happens when that key cannot be
+ends. The cap is `AGENTCC_SANDBOX_KEY_MAX_SPEND_USD` (1000 US dollars unless set); past it
+the gateway refuses the run's model calls.
+`AGENTCC_REQUIRE_EPHEMERAL_SANDBOX_KEY` decides what happens when that key cannot be
 minted. Unset or blank, it is `false` on a self-hosted install and `true` when
-`CLOUD_DEPLOYMENT` names a Future AGI Cloud region; an explicit value wins either way, so
-`false` turns it off on Cloud.
+`CLOUD_DEPLOYMENT` names a Future AGI Cloud region with per-run keys configured; an explicit
+value wins either way, so `false` turns it off on Cloud.
 
 - Off: the launch still starts. Normal builds, certify/prove validations and release runs
   fall back to the shared `AGENTCC_HARNESS_API_KEY`; launches that place no calls use a
@@ -427,15 +448,24 @@ minted. Unset or blank, it is `false` on a self-hosted install and `true` when
   `sandbox_ephemeral_key_issue_failed`), whether or not it places calls. It never falls
   back to `AGENTCC_HARNESS_API_KEY`.
 
-Turn it on for multi-tenant self-hosted installs, where sandboxes run code you do not control
-and must never hold the long-lived platform key. Set it on the backend and on every worker
-that launches sandboxes (the simulation-runner worker). Before turning it on, check that:
+A Future AGI Cloud region has per-run keys configured once `RL_METERING_PLATFORM_ORG_ID`,
+`AGENTCC_REQUIRE_EPHEMERAL_SANDBOX_KEY` or `AGENTCC_SANDBOX_EPHEMERAL_KEYS` is set. With none
+of them set, no per-run key is minted there and builds, runs and chats use
+`AGENTCC_HARNESS_API_KEY`.
+
+Turn `AGENTCC_REQUIRE_EPHEMERAL_SANDBOX_KEY` on for multi-tenant self-hosted installs, where
+sandboxes run code you do not control and must never hold the long-lived platform key. Set it
+on the backend and on every worker that launches sandboxes (the simulation-runner worker).
+Before turning it on, or setting any of the three on Cloud, check that:
 
 - `AGENTCC_ADMIN_TOKEN` is set on those same services;
 - a platform organization resolves: `RL_METERING_PLATFORM_ORG_ID`, or an active stored
   gateway key whose hash matches `AGENTCC_HARNESS_API_KEY`;
 - `AGENTCC_SANDBOX_EPHEMERAL_KEYS` is left on (the default). With it off no per-run key is
-  minted, so calling launches are refused.
+  minted, so calling launches are refused;
+- the platform organization has a gateway provider for every model a run calls;
+- the gateway runs one replica. The replica that mints a per-run key is the only one that
+  holds it, so with more than one a sandbox's calls can be answered `401`.
 
 ## Email alerts need Temporal
 
@@ -618,7 +648,7 @@ TLS proxy (Caddy/nginx)
    └── api.example.com → backend   (port 8000)
 ```
 
-Set `FRONTEND_URL=https://app.example.com` and set both `BASE_URL` and `VITE_HOST_API` to `https://api.example.com`. Make sure backend's `CORS_ALLOWED_ORIGINS` includes `https://app.example.com`.
+Set `FRONTEND_URL=https://app.example.com` and set both `BASE_URL` and `VITE_HOST_API` to `https://api.example.com`. The API then accepts browsers from `https://app.example.com`. List a second UI address in `EXTRA_CSRF_ORIGINS`; if you set `CORS_ALLOWED_ORIGINS`, include `https://app.example.com`, because that list replaces the default.
 
 ### B. Single-origin via reverse proxy route-split
 
@@ -890,15 +920,40 @@ and `deploy/setup.sh` refuse to restart while it is not loaded. To opt out, set
 `CODE_EXECUTOR_APPARMOR_PROFILE=fa-code-executor-relaxed` (once loaded) or
 `unconfined` in `deploy/.env.production`.
 
+The API now accepts browsers only from `FRONTEND_URL`, `APP_URL`,
+`EXTRA_CSRF_ORIGINS` and its own address, or from exactly the origins in
+`CORS_ALLOWED_ORIGINS` when that is set; releases up to v1.68 accepted every
+web page. Write the full `https://` URL people open, and add any other address
+to `deploy/.env.production` before the `up` below. The overlay passes these
+settings to the backend from this release on.
+
+If you serve HTTPS from the UI image itself
+([Native HTTPS](#native-https-for-the-gateway-and-dashboard-compose)): it now
+runs as uid 101 and listens on 8080 and 8443, not as root on 80 and 443.
+Run `sudo chown 101:101 certs/dashboard/tls.key` first (releases up to v1.68
+read the key as root either way), and make your renewal job leave each new key
+readable by uid 101. Together with the `up` below, not earlier, set
+`FRONTEND_HTTP_PORT` to `"8080"` and `FRONTEND_TLS_PORT` to `"8443"` in your
+override, and publish `443:8443` instead of `443:443`. Otherwise the frontend
+does not start, or nothing answers on the published ports. A `config.js`
+mounted from the host must belong to uid 101 too, and an override or proxy
+container that uses port 80 of the `frontend` service must use 8080.
+
+`CODE_EXECUTOR_LOCAL_FALLBACK=true` in `deploy/.env.production` no longer has
+any effect: code evals, built-in ones such as Is JSON included, run only in
+`code-executor` and fail while it is not running.
+
 The UI (`FRONTEND_PORT`, `3000`) and LLM gateway (`AGENTCC_GATEWAY_PORT`,
 `8090`) now listen on `127.0.0.1` unless `deploy/.env.production` sets
 `FI_UI_BIND` and `FI_GATEWAY_BIND`; releases up to v1.68.0 listened on every
 interface. `./bin/update --production apply --stage` keeps an install that
-listened on every interface as it was (it writes `0.0.0.0` and says so), but
-this manual upgrade and `deploy/setup.sh` do not. The manual upgrade says
-nothing; `deploy/setup.sh`, on an existing file, prints a notice naming
-whichever of the two variables the file leaves unset, and writes neither (set
-it to `127.0.0.1` to keep the default and silence the notice).
+listened on every interface as it was: it writes the variables with an empty
+value, which means every IPv4 and IPv6 interface (`0.0.0.0` or `::` when the
+port was published on IPv4 only or IPv6 only), and says so. This manual
+upgrade and `deploy/setup.sh` do not. The manual upgrade says nothing;
+`deploy/setup.sh`, on an existing file, prints a notice naming whichever of the
+two variables the file leaves unset, and writes neither (set it to `127.0.0.1`
+to keep the default and silence the notice).
 
 - **Not affected:** a TLS proxy on the same host that forwards to
   `localhost:3000` or `127.0.0.1:3000`, as in the Caddy and nginx examples
@@ -916,12 +971,13 @@ FI_UI_BIND=0.0.0.0
 FI_GATEWAY_BIND=0.0.0.0   # only if callers on other machines use :8090
 ```
 
-Both ports serve plain HTTP, and `0.0.0.0` publishes them on every interface
-of the host. Docker's published ports bypass host firewalls such as `ufw`, so
-restrict them to the proxy's address with your cloud firewall, security group
-or the `DOCKER-USER` chain, and keep them off the internet (the pre-flight
-checklist below: the frontend is not exposed publicly on port 3000). Leave
-both unset (or `127.0.0.1`) when the proxy runs on the host.
+Both ports serve plain HTTP, and `0.0.0.0` or an empty value publishes them on
+every interface of the host. Docker's published ports bypass host firewalls
+such as `ufw`, so restrict them to the proxy's address with your cloud
+firewall, security group or the `DOCKER-USER` chain, and keep them off the
+internet (the pre-flight checklist below: the frontend is not exposed publicly
+on port 3000). Leave both unset (or `127.0.0.1`) when the proxy runs on the
+host.
 
 ```bash
 COMPOSE="python3 -I deploy/update/production_compose.py docker compose --env-file deploy/.env.production \
@@ -953,6 +1009,13 @@ earlier releases kept in plaintext (API key secrets and monitor delivery URLs),
 and earlier releases cannot read the result. It prints one JSON summary and is
 idempotent, so running it again changes nothing. Before a later rollback, see
 [update/README.md](update/README.md#roll-back).
+
+The step also encrypts gateway webhook headers and signing secrets that earlier
+releases kept only in plaintext. v1.68.0 and earlier read and write only the
+plaintext columns: once this release has created a webhook or changed its
+headers or secret, an earlier release sends that webhook without them. After a
+rollback to such a release, enter the headers and secret of those webhooks
+again.
 
 The step also encrypts Model Hub provider and BYOK credentials that earlier
 releases stored in the reversible legacy encoding, and new and edited
@@ -1072,7 +1135,11 @@ starts an Omega gateway. With no upstream configured, nginx answers
 > `.env` when unset; the overlays themselves keep `OMEGA_REMOTE_BASE_URL` at
 > `http://host.docker.internal:8787` and fall back `OMEGA_EE_INTERNAL_URL` to
 > `${OMEGA_REMOTE_BASE_URL:-}` so BYO-EE `.env` files and non-`omega-ee` runs
-> keep their existing defaults). See [Omega Console](#omega-console). In auto mode
+> keep their existing defaults). The installer makes neither image nor any key
+> file: put both images on this machine and set the three file settings
+> [below](#required-settings-env) first. When one is missing it names it and
+> stops before it writes these settings to `.env`.
+> See [Omega Console](#omega-console). In auto mode
 > (`VITE_OMEGA_CONSOLE` unset), a healthy gateway answering `{"live":true}` on
 > `/omega/api/healthz` turns the **Agent infrastructure** sidebar group on;
 > without a reachable gateway (or with `VITE_OMEGA_CONSOLE=0`), the sidebar

@@ -331,6 +331,59 @@ describe("DataRetentionSection & RetentionChangeDialog", () => {
     });
   });
 
+  it("asks for CONFIRM on a longer window when the server says it is the first one that expires data", async () => {
+    mockPost.mockImplementation((url) => {
+      if (url.includes("/retention/preview/")) {
+        return Promise.resolve({
+          data: {
+            result: {
+              retention: {
+                data_type: "simulation_recordings",
+                current_days: 90,
+                days: 180,
+                extra_gb_month: 0,
+                monthly_usd: 0,
+                shortening: true,
+                requires_confirmation: true,
+                grace_days: 7,
+                deletes_on: "2026-12-16",
+              },
+            },
+          },
+        });
+      }
+      return Promise.resolve({ data: { result: { ok: true } } });
+    });
+
+    renderWithQuery(<DataRetentionSection plan="business" />);
+    fireEvent.click(
+      await screen.findByTestId("retention-change-simulation_recordings"),
+    );
+    const dialog = await screen.findByTestId("retention-change-dialog");
+    fireEvent.click(within(dialog).getByTestId("retention-window-180"));
+
+    const warning = await screen.findByTestId("retention-shorten-warning");
+    expect(warning).toHaveTextContent("older than 180 days will be deleted");
+    expect(warning).toHaveTextContent("Dec 16, 2026");
+    expect(dialog).not.toHaveTextContent("Starts today");
+
+    const saveBtn = screen.getByTestId("retention-save-btn");
+    expect(saveBtn).toBeDisabled();
+    fireEvent.change(screen.getByTestId("retention-confirm-input"), {
+      target: { value: "CONFIRM" },
+    });
+    expect(saveBtn).toBeEnabled();
+
+    fireEvent.click(saveBtn);
+    await waitFor(() => {
+      expect(mockPost).toHaveBeenCalledWith("/usage/v2/retention/update/", {
+        data_type: "simulation_recordings",
+        days: 180,
+        confirm_days: 180,
+      });
+    });
+  });
+
   it("lets Gateway logs pick Off ($0), Raw (raw_050), or Full Observe (observe_100) and sends gateway_log_storage_mode only when days are unchanged", async () => {
     mockPost.mockImplementation((url) => {
       if (url.includes("/retention/preview/")) {
@@ -548,11 +601,23 @@ describe("DataRetentionSection & RetentionChangeDialog", () => {
           data: {
             result: {
               ...BUSINESS_RETENTION_REPLY.data.result,
+              // The server marks these two together, and counts every day of
+              // an unenforced window as included: none of it is billed.
               data_types: BUSINESS_RETENTION_REPLY.data.result.data_types.map(
-                (row) =>
-                  row.data_type === "eval_results"
-                    ? { ...row, enforced: false }
-                    : { ...row, enforced: true },
+                (row) => {
+                  const enforced = !["traces", "eval_results"].includes(
+                    row.data_type,
+                  );
+                  return {
+                    ...row,
+                    enforced,
+                    included_days: enforced ? row.included_days : row.days,
+                    contract: false,
+                    measured: true,
+                    extra_gb_month: 0,
+                    monthly_cost_usd: 0,
+                  };
+                },
               ),
             },
           },
@@ -562,11 +627,12 @@ describe("DataRetentionSection & RetentionChangeDialog", () => {
     });
 
     renderWithQuery(<DataRetentionSection plan="business" />);
-    const evalRow = await screen.findByTestId("retention-row-eval_results");
-    expect(evalRow).toHaveTextContent("Not enforced");
-    expect(
-      within(evalRow).queryByTestId("retention-change-eval_results"),
-    ).toBeNull();
+    for (const dataType of ["traces", "eval_results"]) {
+      const row = await screen.findByTestId(`retention-row-${dataType}`);
+      expect(row).toHaveTextContent("Not enforced");
+      expect(row).not.toHaveTextContent("Extended");
+      expect(within(row).queryByRole("button")).toBeNull();
+    }
     // Enforced row still offers Change
     expect(
       screen.getByTestId("retention-change-gateway_logs"),

@@ -36,6 +36,7 @@ from model_hub.utils.annotation_queue_helpers import (
     resolve_source_object,
     resolve_source_organization_and_workspace,
     source_project,
+    source_read_project_ids,
     span_source_trace_id,
     tracer_project_id_for_source,
 )
@@ -68,13 +69,14 @@ def _span_source_trace_id(source_type, source_obj):
     return span_source_trace_id(source_type, source_obj)
 
 
-def _resolve_queue_item(queue_item_id, source_type, source_obj, organization, user):
+def _resolve_queue_item(queue_item_id, source_type, source_obj, request):
     """Return a ``QueueItem`` to attribute a score to.
 
     If the request includes ``queue_item_id``, validate and return it.
     Otherwise fall back to the source's default queue, creating both the
     queue and the item if necessary.
     """
+    organization = request.organization
     if queue_item_id:
         try:
             queue_item = QueueItem.objects.get(
@@ -102,7 +104,7 @@ def _resolve_queue_item(queue_item_id, source_type, source_obj, organization, us
             return None
         return queue_item
     return resolve_default_queue_item_for_source(
-        source_type, source_obj, organization, user
+        source_type, source_obj, organization, request.user, request=request
     )
 
 
@@ -493,11 +495,7 @@ class ScoreViewSet(viewsets.ModelViewSet):
         # there is no truly "inline" score; everything lives in a queue.
         try:
             queue_item = _resolve_queue_item(
-                data.get("queue_item_id"),
-                source_type,
-                source_obj,
-                request.organization,
-                request.user,
+                data.get("queue_item_id"), source_type, source_obj, request
             )
         except DefaultQueueArchived:
             return self._gm.bad_request(DEFAULT_QUEUE_ARCHIVED_MESSAGE)
@@ -678,11 +676,7 @@ class ScoreViewSet(viewsets.ModelViewSet):
 
             try:
                 queue_item = _resolve_queue_item(
-                    data.get("queue_item_id"),
-                    source_type,
-                    source_obj,
-                    request.organization,
-                    request.user,
+                    data.get("queue_item_id"), source_type, source_obj, request
                 )
             except DefaultQueueArchived:
                 return self._gm.bad_request(DEFAULT_QUEUE_ARCHIVED_MESSAGE)
@@ -977,9 +971,14 @@ class ScoreViewSet(viewsets.ModelViewSet):
             # FK that's still in PG). Read the lean ``scope_by_ids`` projection
             # (project_id + trace_id only): pulling the full span row here blows
             # the shared ClickHouse memory limit (code 241) on fat voice spans.
+            read_project_ids = source_read_project_ids(
+                pinned_project_ids,
+                organization=request.organization,
+                workspace=getattr(request, "workspace", None),
+            )
             with get_reader() as reader:
                 span_scope = reader.scope_by_ids(
-                    [str(source_id)], project_ids=pinned_project_ids
+                    [str(source_id)], project_ids=read_project_ids
                 ).get(str(source_id))
             span_belongs_to_org = False
             trace_id = None

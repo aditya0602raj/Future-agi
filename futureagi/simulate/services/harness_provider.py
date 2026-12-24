@@ -137,6 +137,8 @@ _SOURCE_UPLOAD_MAX_BYTES = PREBUILD_MAX_BYTES
 _SOURCE_UPLOAD_MAX_FILES = PREBUILD_MAX_FILES
 # Multipart framing and one `paths` field per file, on top of the files themselves.
 _SOURCE_UPLOAD_FRAMING_BYTES = 8 * _MIB
+# An uploaded folder can keep its own source under these names, so they are stored.
+_UPLOAD_SKIP_DIRS = PREBUILD_SKIP_DIRS - {"build", "dist", "target", "site-packages"}
 
 
 def _receive_source_zip(request, store) -> Response:
@@ -914,6 +916,7 @@ def _refuse_while_workflow_exits(job: HostedHarnessJob) -> None:
             "customization_still_stopping",
             "This copy is still stopping. Try again in a moment.",
             status_code=409,
+            retryable=True,
         )
 
 
@@ -1935,9 +1938,9 @@ def serialize_job(
     )
     public_metadata = _metadata_for_read(job, source_review=resolved_review)
     if public_metadata.get("customization"):
-        from simulate.services.harness_releases import recoverable_customization
+        from simulate.services.harness_releases import continuable_customization
 
-        public_metadata["customization_can_continue"] = recoverable_customization(
+        public_metadata["customization_can_continue"] = continuable_customization(
             job, conversation
         )
     from simulate.services.sandbox_admission import get_capacity_queue_summary
@@ -2181,58 +2184,18 @@ def _public_prebuild_gate(gate: Mapping[str, Any] | None) -> dict[str, Any] | No
     }
 
 
-_KNOWN_AGENT_SERVICE_API_KEYS = frozenset(
+# Model keys v1.68.0 did not know: it only warned when an agent's code read one.
+_MODEL_KEYS_NEW_SINCE_1_68 = frozenset(
     {
-        "ARCADE_API_KEY",
-        "ARK_API_KEY",
-        "ASSEMBLYAI_API_KEY",
-        "BRAVE_API_KEY",
-        "BROWSERBASE_API_KEY",
         "CEREBRAS_API_KEY",
-        "CHUNKR_API_KEY",
-        "COMPOSIO_API_KEY",
-        "DASHSCOPE_API_KEY",
-        "DAYTONA_API_KEY",
         "DEEPSEEK_API_KEY",
-        "E2B_API_KEY",
-        "EXA_API_KEY",
-        "EXA_SEARCH_API_KEY",
-        "FAL_API_KEY",
-        "FIRECRAWL_API_KEY",
         "FIREWORKS_API_KEY",
-        "GLADIA_API_KEY",
-        "GOOGLE_GEMINI_API_KEY",
         "GOOGLE_GENERATIVE_AI_API_KEY",
-        "HUGGINGFACE_API_KEY",
-        "HUME_API_KEY",
-        "JINA_API_KEY",
-        "LANGCHAIN_API_KEY",
-        "LANGSMITH_API_KEY",
-        "LMNT_API_KEY",
-        "MEM0_API_KEY",
         "MOONSHOT_API_KEY",
-        "NEBIUS_API_KEY",
-        "NIM_API_KEY",
-        "NVIDIA_API_KEY",
         "OPENROUTER_API_KEY",
         "PERPLEXITY_API_KEY",
-        "PINECONE_API_KEY",
-        "PLAYHT_API_KEY",
-        "QDRANT_API_KEY",
-        "REPLICATE_API_KEY",
-        "RIME_API_KEY",
-        "SAMBANOVA_API_KEY",
-        "SERPAPI_API_KEY",
-        "SERPER_API_KEY",
-        "SONIOX_API_KEY",
-        "SPEECHMATICS_API_KEY",
-        "TAVILY_API_KEY",
         "TOGETHER_API_KEY",
-        "VOYAGE_API_KEY",
-        "WEAVIATE_API_KEY",
         "XAI_API_KEY",
-        "ZEP_API_KEY",
-        "ZHIPUAI_API_KEY",
     }
 )
 
@@ -2246,14 +2209,13 @@ def _merge_required_env_detectors(
     gate_required: AbstractSet[str],
     gate_optional: AbstractSet[str],
     verifiable: AbstractSet[str],
-    recognized_source_keys: AbstractSet[str],
     model_provider_keys: AbstractSet[str],
     family_aliases: AbstractSet[str],
 ) -> tuple[set[str], set[str], set[str], set[str], set[str]]:
     hard_source = source_required - source_nullable
     conditional_keys = ((source_optional | source_nullable) - hard_source) & verifiable
     effective_scan_required = scan_required - (conditional_keys - model_provider_keys)
-    merged_required = (source_required & recognized_source_keys) | (
+    merged_required = (source_required & verifiable) | (
         effective_scan_required - family_aliases
     )
     strict_model_keys = (
@@ -2326,9 +2288,6 @@ def _connector_credential_readiness(
     # another model key is already strictly required and the scan listed multiple
     # nullable selector alternatives); other scan names are always required.
     # Runner-reserved names are stripped so preflight never asks for platform keys.
-    recognized_source_keys = verifiable | (
-        _KNOWN_AGENT_SERVICE_API_KEYS - family_aliases
-    )
     safe_source_keys = set(filter_user_environment_names(source_api_keys))
     safe_optional_keys = set(filter_user_environment_names(optional_source_api_keys))
     safe_nullable_keys = set(filter_user_environment_names(nullable_source_api_keys))
@@ -2349,7 +2308,6 @@ def _connector_credential_readiness(
         gate_required=safe_gate_required,
         gate_optional=safe_gate_optional,
         verifiable=verifiable,
-        recognized_source_keys=recognized_source_keys,
         model_provider_keys=MODEL_PROVIDER_API_KEYS,
         family_aliases=family_aliases,
     )
@@ -2423,6 +2381,15 @@ def _connector_credential_readiness(
             - file_aliases
             - family_aliases
         )
+        if provided & MODEL_PROVIDER_API_KEYS and not provided.intersection(candidates):
+            # Beside a given model key, newer ones only the code reads form no choice.
+            candidates = [
+                name
+                for name in candidates
+                if name not in _MODEL_KEYS_NEW_SINCE_1_68
+                or name in scan_choice_names
+                or name in safe_scan_required
+            ]
         if len(candidates) > 1:
             llm_options = candidates
             required_api_keys -= set(llm_options)
@@ -2437,6 +2404,15 @@ def _connector_credential_readiness(
         required_api_keys -= nullable_model - (
             scan_named if len(scan_named) == 1 else set()
         )
+    if not remote and provided & MODEL_PROVIDER_API_KEYS:
+        # With a model key given, one of these that only the code reads stays optional.
+        newer_model_keys = (
+            (required_api_keys & _MODEL_KEYS_NEW_SINCE_1_68)
+            - provided
+            - safe_scan_required
+        )
+        required_api_keys -= newer_model_keys
+        merged_gate_optional |= newer_model_keys
     other_choice_names = {name for grp in other_choice_groups for name in grp}
     optional_extra = (
         set()
@@ -5113,9 +5089,9 @@ class HostedHarnessProvider:
         """Start a parked copy again from its stored workspace; one already continuing is
         answered as it is."""
         from simulate.services.harness_releases import (
+            continuable_customization,
             continue_customization,
             customization_of,
-            recoverable_customization,
             resuming_customization,
         )
         from simulate.services.harness_usage import require_harness_authoring
@@ -5135,9 +5111,7 @@ class HostedHarnessProvider:
             _public_base_url(request)
         except HostedHarnessError as exc:
             return Response(exc.as_dict(), status=exc.status_code)
-        resumable = (
-            job.state == HostedHarnessJob.State.PARKED or recoverable_customization(job)
-        )
+        resumable = continuable_customization(job)
         if resumable:
             try:
                 require_harness_authoring(str(job.organization_id))
@@ -6720,6 +6694,7 @@ class HostedHarnessProvider:
                 status=status.HTTP_400_BAD_REQUEST,
             )
         from simulate.services.harness_usage import require_harness_call_usage
+        from simulate.services.run_limit_unit import refuse_limit_from_outdated_page
 
         try:
             require_harness_call_usage(environment)
@@ -6731,6 +6706,9 @@ class HostedHarnessProvider:
         coder = coding_agent_key(request)
         split = request.validated_data.get("split")
         try:
+            refuse_limit_from_outdated_page(
+                request, request.validated_data.get("max_credits")
+            )
             # Refused before a Run exists: its sandbox could not call back.
             base_url = _public_base_url(request)
             refuse_coding_agent_split(request, split)
@@ -7012,6 +6990,24 @@ class HostedHarnessProvider:
                     "This design stopped before it was finished; continue it to carry on."
                     if waiting
                     else "This design has finished; start a new design from it to change it.",
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="conversation_closed",
+                ),
+                status=status.HTTP_409_CONFLICT,
+            )
+        if (
+            job.state in terminal_states or job.state == HostedHarnessJob.State.PARKED
+        ) and ((job.payload or {}).get("metadata") or {}).get("customization"):
+            # Only the customization process answers its conversation, and it is paused
+            # (waiting on Continue) or has exited.
+            from simulate.services.harness_releases import continuable_customization
+
+            continuable = continuable_customization(job)
+            return Response(
+                build_error_envelope(
+                    "This customization stopped before it was finished; continue it to carry on."
+                    if continuable
+                    else "This customization has finished; start a new one to change it.",
                     status_code=status.HTTP_409_CONFLICT,
                     code="conversation_closed",
                 ),
@@ -8764,7 +8760,7 @@ class HostedHarnessProvider:
         filtered_pairs = [
             (uploaded, raw_path)
             for uploaded, raw_path in zip(files, paths, strict=True)
-            if not PREBUILD_SKIP_DIRS.intersection(
+            if not _UPLOAD_SKIP_DIRS.intersection(
                 str(raw_path or "").replace("\\", "/").split("/")
             )
         ]

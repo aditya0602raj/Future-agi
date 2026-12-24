@@ -1944,9 +1944,124 @@ def _span_session_vehicle(observation_span, trace_id, project_id):
     )
 
 
+_PROMPT_CALL_ROOT = re.compile(r"\{\{\s*call(?:\.[A-Za-z_]\w*)*\s*\}\}")
+# The providers' names for the agent's side of a call. Any other speaker (the
+# caller, a tool) keeps the name the provider gave it.
+_CALL_AGENT_ROLES = frozenset({"agent", "assistant", "bot"})
+
+
+def _reads_call_context(eval_template, binding_config) -> bool:
+    """Whether the evaluator's judge reads the call a span records: an agent
+    evaluator with call context on, or one whose prompt names ``{{call}}``."""
+    from common.utils.data_injection import effective_data_injection, is_enabled
+    from evaluations.constants import AGENT_EVALUATOR_TYPE_ID
+    from simulate.services.harness_call_context import takes_call_context
+
+    template_config = getattr(eval_template, "config", None)
+    template_config = template_config if isinstance(template_config, dict) else {}
+    if template_config.get("eval_type_id") != AGENT_EVALUATOR_TYPE_ID:
+        return False
+    names_the_call = any(
+        isinstance(text, str) and _PROMPT_CALL_ROOT.search(text)
+        for text in (
+            template_config.get("rule_prompt"),
+            getattr(eval_template, "criteria", None),
+        )
+    )
+    on = names_the_call or is_enabled(
+        effective_data_injection(template_config, binding_config), "call_context"
+    )
+    return on and takes_call_context(eval_template, binding_config)
+
+
+def _call_turns(call_log: dict, span_attrs: dict) -> list[dict]:
+    """What was said in a call, in order: ``{"speaker", "content"}``.
+
+    From the provider's log as the call detail shows it, else the transcript
+    the collector stored beside the span, else the flattened
+    ``conversation.transcript.<n>.message.*`` attributes.
+    """
+    entries = call_log.get("transcript")
+    if not entries:
+        entries = span_attrs.get("fi.conversation.transcript")
+        if isinstance(entries, str):
+            try:
+                entries = json.loads(entries)
+            except json.JSONDecodeError:
+                entries = None
+    if not isinstance(entries, list) or not entries:
+        numbers = sorted(
+            int(match.group(1))
+            for key in span_attrs
+            if (
+                match := re.fullmatch(
+                    r"conversation\.transcript\.(\d+)\.message\.content", str(key)
+                )
+            )
+        )
+        entries = [
+            {
+                part: span_attrs.get(f"conversation.transcript.{n}.message.{part}")
+                for part in ("role", "content")
+            }
+            for n in numbers
+        ]
+    turns = []
+    for entry in entries:
+        content = entry.get("content") if isinstance(entry, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            continue
+        role = str(entry.get("role") or "")
+        speaker = "agent" if role.lower() in _CALL_AGENT_ROLES else role
+        turns.append({"speaker": speaker or "unknown", "content": content})
+    return turns
+
+
+def build_call_context(span) -> dict | None:
+    """The ``call_context`` a voice call's conversation span gives the judge:
+    what was said and how the call went, or None when the span records no
+    conversation. Phone numbers, recordings and provider settings stay out.
+    """
+    from tracer.utils.attribute_accessor import get_span_attributes
+
+    if getattr(span, "observation_type", None) != ObservationType.CONVERSATION:
+        return None
+    span_attrs = get_span_attributes(span)
+    raw_log = span_raw_log(span_attrs, span_id=str(span.id))
+    call_log = _voice_call_log(span, raw_log, span_attrs)
+    turns = _call_turns(call_log, span_attrs)
+    if not turns:
+        return None
+    kept = {
+        key: call_log.get(key)
+        for key in (
+            "status",
+            "call_type",
+            "started_at",
+            "duration_seconds",
+            "call_summary",
+            "ended_reason",
+        )
+    }
+    return {
+        "id": str(span.id),
+        "trace_id": str(getattr(span, "trace_id", "") or ""),
+        "project_id": str(getattr(span, "project_id", "") or ""),
+        **{key: value for key, value in kept.items() if value not in (None, "")},
+        "message_count": len(turns),
+        "transcript": turns,
+    }
+
+
 def span_eval_contexts(observation_span, eval_template, binding_config) -> dict:
     """Data Injection context kwargs for a span-level eval."""
     contexts: dict = {}
+    if _reads_call_context(eval_template, binding_config):
+        # A span with no conversation skips the kwarg, so the judge is told the
+        # call is missing instead of reading an empty one.
+        call_context = build_call_context(observation_span)
+        if call_context is not None:
+            contexts["call_context"] = call_context
     if not task_context_digest_enabled():
         _di = _binding_context_flags(binding_config, eval_template)
         if _di["span_context"]:
@@ -2553,6 +2668,45 @@ def _enforce_tracer_routed_usage_limit(
         except ImportError:
             raise ValueError(usage_check.reason or "Usage limit exceeded") from None
         raise UsageLimitExceeded(usage_check)
+
+
+def _run_eval_with_task_cost(run_eval, request, *, custom_eval_config):
+    """Run the evaluator; inside an eval-task entry run, record its cost once.
+
+    The cost is recorded as soon as the evaluator returns, before its result
+    is processed, so the next entry's spend gate sees it. A failure after a
+    paid model call started records an unknown cost; a failure before any
+    paid call records nothing. Outside an eval-task entry run this is
+    ``run_eval(request)``.
+    """
+    from tracer.services.eval_tasks.entries import engine_cost_owner, engine_run_epoch
+
+    owner = engine_cost_owner()
+    if owner is None:
+        return run_eval(request)
+    run = engine_run_epoch()
+
+    from evaluations.charge_boundary import on_paid_call_failure
+    from tracer.services.eval_tasks.costs import billable_eval_cost, record_eval_cost
+
+    config_id = getattr(custom_eval_config, "id", None)
+    with on_paid_call_failure(
+        lambda: record_eval_cost(
+            None, custom_eval_config_id=config_id, owner=owner, run=run
+        )
+    ):
+        result = run_eval(request)
+    record_eval_cost(
+        billable_eval_cost(
+            getattr(result, "cost", None),
+            getattr(result, "evaluator", None),
+            org_id=getattr(request, "organization_id", None),
+        ),
+        custom_eval_config_id=config_id,
+        owner=owner,
+        run=run,
+    )
+    return result
 
 
 def _emit_eval_billing(
@@ -3465,13 +3619,18 @@ def _execute_evaluation(
         # when the eval-task engine runs it and the refusal can clear
         # (``_deferred_input_error``); otherwise it records an error.
         _eval_inputs = dict(gt_params)
+        # The context the running version reads, which a pinned run takes from
+        # its own version's settings and prompt.
         _eval_inputs.update(
-            span_eval_contexts(observation_span, eval_model, custom_eval_config.config)
+            span_eval_contexts(
+                observation_span, run_template, custom_eval_config.config
+            )
         )
         _inputs_built = True
 
         # --- Run eval via unified engine ---
-        result = run_eval(
+        result = _run_eval_with_task_cost(
+            run_eval,
             EvalRequest(
                 eval_template=eval_model,
                 inputs=_eval_inputs,
@@ -3486,7 +3645,8 @@ def _execute_evaluation(
                 workspace_id=ws_id,
                 pinned_version=run_version,
                 agent_context_evidence=task_context_digest_enabled(),
-            )
+            ),
+            custom_eval_config=custom_eval_config,
         )
         run_warnings = _with_fit_warnings(run_warnings, result)
 
@@ -5175,8 +5335,8 @@ def _resolve_trace_path(trace: Trace, path: str):
 # wrapper is unchanged).
 # Reusable per-request caps for eval playground / session mapping reads so
 # wide sessions cannot trigger unbounded ClickHouse/PG trace and span fan-out.
-SESSION_MAPPING_MAX_TRACES: int = 200
-SESSION_MAPPING_MAX_SPANS: int = 2000
+SESSION_MAPPING_MAX_TRACES: int = 1000
+SESSION_MAPPING_MAX_SPANS: int = 20000
 
 
 class SessionMappingLimitExceeded(ValueError):
@@ -5188,7 +5348,7 @@ class SessionMappingLimitExceeded(ValueError):
         self.observed = observed
         super().__init__(
             f"Session mapping exceeds the maximum of {limit} {resource} per request "
-            f"(found {observed})."
+            f"(found {observed}). An evaluation task can still run on this session."
         )
 
 
@@ -6000,12 +6160,13 @@ def _execute_evaluation_for_trace(
         _eval_inputs = dict(gt_params)
         _eval_inputs.update(
             trace_eval_contexts(
-                trace, anchor_span, eval_template, custom_eval_config.config
+                trace, anchor_span, run_template, custom_eval_config.config
             )
         )
         _inputs_built = True
 
-        result = run_eval(
+        result = _run_eval_with_task_cost(
+            run_eval,
             EvalRequest(
                 eval_template=eval_template,
                 inputs=_eval_inputs,
@@ -6020,7 +6181,8 @@ def _execute_evaluation_for_trace(
                 workspace_id=ws_id,
                 pinned_version=run_version,
                 agent_context_evidence=task_context_digest_enabled(),
-            )
+            ),
+            custom_eval_config=custom_eval_config,
         )
         run_warnings = _with_fit_warnings(run_warnings, result)
 
@@ -6295,12 +6457,13 @@ def _execute_evaluation_for_session(
         _eval_inputs = dict(gt_params)
         _eval_inputs.update(
             session_eval_contexts(
-                trace_session, eval_template, custom_eval_config.config
+                trace_session, run_template, custom_eval_config.config
             )
         )
         _inputs_built = True
 
-        result = run_eval(
+        result = _run_eval_with_task_cost(
+            run_eval,
             EvalRequest(
                 eval_template=eval_template,
                 inputs=_eval_inputs,
@@ -6315,7 +6478,8 @@ def _execute_evaluation_for_session(
                 workspace_id=ws_id,
                 pinned_version=run_version,
                 agent_context_evidence=task_context_digest_enabled(),
-            )
+            ),
+            custom_eval_config=custom_eval_config,
         )
         run_warnings = _with_fit_warnings(run_warnings, result)
 

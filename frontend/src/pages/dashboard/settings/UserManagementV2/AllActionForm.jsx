@@ -35,6 +35,10 @@ import { useAuthContext } from "src/auth/hooks";
 import ChipsInput from "src/components/ChipsInput/ChipsInput";
 import { Events, PropertyName, trackEvent } from "src/utils/Mixpanel";
 import { useUserManagementStore } from "./UserManagementStore";
+import {
+  MEMBER_GATEWAY_KEYS_WARNING,
+  notifyMemberRemoved,
+} from "./memberGatewayKeys";
 
 const isValidEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
 const formatItem = (email) => email.trim().toLowerCase();
@@ -63,6 +67,19 @@ const isExistingOrgMember = (member) => {
 
 const getExistingMemberRoleLabel = (member) =>
   member?.org_role || orgLevelToString[member?.org_level] || "Member";
+
+// The invite keeps an existing member's organization role, so without a
+// workspace in it (Admin and Owner invites) nothing changed for them.
+const existingMembersNotice = (count, workspaceAccess) =>
+  workspaceAccess?.length
+    ? [
+        `Added ${count} existing ${count === 1 ? "member" : "members"} to selected workspace(s)`,
+        { variant: "success" },
+      ]
+    : [
+        `${count} ${count === 1 ? "person is" : "people are"} already in this organization. Their role has not changed.`,
+        { variant: "info" },
+      ];
 
 const areAllExistingOrgMembers = (emails, existingOrgMemberEmails) =>
   Array.isArray(emails) &&
@@ -422,8 +439,10 @@ const AllActionForm = ({
       if (revealInviteLinks && awaitingInviteRef.current) {
         if (alreadyMemberCount > 0) {
           enqueueSnackbar(
-            `Added ${alreadyMemberCount} existing ${alreadyMemberCount === 1 ? "member" : "members"} to selected workspace(s)`,
-            { variant: "success" },
+            ...existingMembersNotice(
+              alreadyMemberCount,
+              variables?.workspace_access,
+            ),
           );
         }
         if (invitedCount > 0) {
@@ -441,8 +460,10 @@ const AllActionForm = ({
       }
       if (alreadyMemberCount > 0) {
         enqueueSnackbar(
-          `Added ${alreadyMemberCount} existing ${alreadyMemberCount === 1 ? "member" : "members"} to selected workspace(s)`,
-          { variant: "success" },
+          ...existingMembersNotice(
+            alreadyMemberCount,
+            variables?.workspace_access,
+          ),
         );
       }
       handleOnClose();
@@ -477,10 +498,8 @@ const AllActionForm = ({
     useMutation({
       meta: { errorHandled: true },
       mutationFn: (data) => axios.delete(endpoints.rbac.memberRemove, { data }),
-      onSuccess: () => {
-        enqueueSnackbar("Member removed from organization", {
-          variant: "success",
-        });
+      onSuccess: (response) => {
+        notifyMemberRemoved(response);
         refetchData();
         handleOnClose();
       },
@@ -997,14 +1016,15 @@ const AllActionForm = ({
                     fullWidth
                   />
                 )}
-              {allSelectedAreExistingOrgMembers && (
+              {matchedExistingMembers.length > 0 && (
                 <Typography
                   variant="body2"
                   color="text.secondary"
                   data-testid="existing-org-role-unchanged-note"
                 >
-                  Existing organization members keep their current organization
-                  role and will be added to the selected workspaces.
+                  {showInviteWorkspaceFields
+                    ? "Existing organization members keep their current organization role and will be added to the selected workspaces. A higher workspace role they already have there stays."
+                    : "Existing organization members keep their current organization role. To change it, edit them on the Members page."}
                 </Typography>
               )}
 
@@ -1274,6 +1294,13 @@ const AllActionForm = ({
           showUserData
           showRole
           title="Are you sure you want to remove this member?"
+          formSection={
+            canRemoveFromOrganization && userData?.type !== "invite" ? (
+              <Typography variant="body2" color="text.primary">
+                {MEMBER_GATEWAY_KEYS_WARNING}
+              </Typography>
+            ) : undefined
+          }
           actionButton={
             <Box display="flex" gap={2}>
               <Button variant="outlined" onClick={handleOnClose}>
@@ -1542,6 +1569,11 @@ const AllActionForm = ({
             showUserData
             showRole
             title="This is the user's only workspace. Removing them will also remove them from the organization entirely."
+            formSection={
+              <Typography variant="body2" color="text.primary">
+                {MEMBER_GATEWAY_KEYS_WARNING}
+              </Typography>
+            }
             actionButton={
               <Box display="flex" gap={2}>
                 <Button

@@ -121,9 +121,10 @@ body = '''
 On a fresh install (no volumes of this Compose project yet) `./bin/install`
 fills every key below that is empty or still a `CHANGEME-` placeholder with a
 random value and writes it to `.env`. It keeps configured values. On an
-existing install it fills only `INTEGRATION_ENCRYPTION_KEY`,
-`AGENTCC_WEBHOOK_SECRET`, `CODE_EXECUTOR_API_TOKEN`,
-`FI_COLLECTOR_ADMIN_TOKEN`, `SQL_WORKBENCH_CH_PASSWORD` and, on Standalone, `REDIS_PASSWORD`. It warns
+existing install it fills only `AGENTCC_WEBHOOK_SECRET`,
+`CODE_EXECUTOR_API_TOKEN`, `FI_COLLECTOR_ADMIN_TOKEN`,
+`SQL_WORKBENCH_CH_PASSWORD`, on Distributed `INTEGRATION_ENCRYPTION_KEY` and,
+on Standalone, `REDIS_PASSWORD`. It warns
 about the rest if they are unset.
 `--wipe-volumes` and `./bin/uninstall --wipe-data` make the next install fresh
 again, and a value already in `.env` is kept even then.
@@ -167,13 +168,13 @@ what breaks.
     keys = ["AGENTCC_INTERNAL_API_KEY"]
     default = "`local-dev-only-shared-secret-replace-me`"
     setups = ["S", "D", "H"]
-    text = "Shared secret for app-to-gateway calls, and through the gateway your provider keys. Both sides read the same value, so it can change at any time."
+    text = "Shared secret for app-to-gateway calls, and through the gateway your provider keys. Both sides read the same value, so it can change at any time. The gateway refuses to start on a value that contains a default published in this repository or is a `CHANGEME-` placeholder; on Standalone and Distributed installs `bin/install` and a `bin/update apply` run by hand replace such a value (and an empty one on Distributed, where Compose falls back to the published default) with a generated one, while automatic updates refuse instead. Production installs (`deploy/setup.sh`) are not changed: set it there yourself."
 
     [[part.section.row]]
     keys = ["AGENTCC_ADMIN_TOKEN"]
     default = "`local-dev-only-admin-token-replace-me`"
     setups = ["S", "D", "H"]
-    text = "Bearer token for the LLM gateway's admin API. The gateway also sends it when it loads keys from the app."
+    text = "Bearer token for the LLM gateway's admin API. The gateway also sends it when it loads keys from the app. The gateway refuses to start on a weak token: shorter than 32 characters, a placeholder, or one that contains a default published in this repository. On Standalone and Distributed installs `bin/install` and a `bin/update apply` run by hand replace a `CHANGEME-` placeholder or a value that contains a published default (and an empty one on Distributed, where Compose falls back to the published default) with a generated one, while automatic updates refuse instead. Production installs (`deploy/setup.sh`) are not changed: set it there yourself. Any other weak token stays as it is and the gateway says why it refuses it."
 
     [[part.section.row]]
     keys = ["SQL_WORKBENCH_CH_PASSWORD"]
@@ -207,9 +208,9 @@ what breaks.
 
     [[part.section.row]]
     keys = ["INTEGRATION_ENCRYPTION_KEY"]
-    default = "Empty. With `ENV_TYPE=local`, every process start makes a throwaway key, so saved integration credentials do not survive a restart. Other `ENV_TYPE`s: connecting an integration fails."
+    default = { S = "empty, and the app makes one on its first start and keeps it in `/data/.integration-encryption-key`", "D H" = "empty. With `ENV_TYPE=local`, every process start makes a throwaway key, so saved integration credentials do not survive a restart. Other `ENV_TYPE`s: connecting an integration fails" }
     setups = ["S", "D", "H"]
-    text = "Fernet key (32 random bytes, URL-safe base64) that encrypts stored integration credentials. Changing it strands what was saved with the old key; those integrations must be connected again."
+    text = "Fernet key (32 random bytes, URL-safe base64) that encrypts stored integration credentials. Changing it strands what was saved with the old key; those integrations must be connected again. To set it on a Standalone install that ran without one, copy the content of `/data/.integration-encryption-key`."
 
     [[part.section.row]]
     keys = ["REDIS_PASSWORD"]
@@ -451,6 +452,12 @@ instead, and answers the same whether or not the address has an account.
     setups = ["S", "D", "H"]
     text = "Advanced: any Django email backend class path. Mailgun is the supported provider; SMTP host settings are not read from the environment."
 
+    [[part.section.row]]
+    keys = ["EVAL_BLOCK_EMAILS_ENABLED"]
+    default = "`false`"
+    setups = ["S", "D", "H"]
+    text = "`true` emails organization owners, workspace admins and the creators of the affected projects when a plan rate limit or used-up credits block continuous evals, at most once every 7 days per workspace and cause. Needs email delivery. When it is first turned on, the check looks back 15 minutes, so older blocks are not reported. Helm: `config.extraEnv`."
+
 [[part]]
 heading = "3. Optional integrations"
 body = '''
@@ -539,12 +546,6 @@ which Standalone's app image leaves out; see
     text = "OpenRouter key for the app."
 
     [[part.section.row]]
-    keys = ["HUGGINGFACE_API_TOKEN"]
-    default = "empty"
-    setups = ["S", "D", "H"]
-    text = "Hugging Face token for models pulled from the Hub."
-
-    [[part.section.row]]
     keys = ["PERPLEXITY_API_KEY", "GROQ_API_KEY", "XAI_API_KEY"]
     default = "empty"
     setups = ["S", "D", "H"]
@@ -555,6 +556,12 @@ which Standalone's app image leaves out; see
     default = "empty"
     setups = ["S", "D", "H"]
     text = "Speech providers for voice simulations."
+
+    [[part.section.row]]
+    keys = ["COLLECTOR_SERVICE_GRANTS_ENABLED"]
+    default = "unset: call import cannot be turned on for an agent, and agents that already import calls continue"
+    setups = ["S", "D", "H"]
+    text = "Set it to `true` to let people turn on observability for a Vapi, Retell or Bland agent, which imports its calls into Observe. `false` stops all call import, also for agents that already have it on. Set the same value on the backend and the workers, then restart them."
 
   [[part.section]]
   heading = "Enterprise Edition"
@@ -755,7 +762,7 @@ keeps its default below, so parallelism stays off until you turn it on.
     keys = ["ALK_E2B_LEASE_TTL_SECONDS"]
     default = "`1800`"
     setups = ["S", "D", "H"]
-    text = "Bounded E2B sandbox lease duration in seconds for hosted runs with active poll renewal. Initial launch and poll renewals cap the provider timeout at this window while long runs keep renewing until their job deadline."
+    text = "Bounded E2B sandbox lease duration in seconds for hosted runs with active poll renewal. Initial launch and poll renewals cap the provider timeout at this window while long runs keep renewing until their job deadline. A poll renews it once half or less is left, so at the default E2B stops the sandbox of a running build or simulation when the simulation runner is away for 15 to 30 minutes. Raise it, for example to `7200` but not above `ALK_E2B_MAX_TTL_SECONDS`, on the backend and all workers before runs start if you plan longer work on the runner."
 
     [[part.section.row]]
     keys = ["AGENT_FIX_E2B_TEMPLATE_REFERENCE"]
@@ -831,15 +838,15 @@ keeps its default below, so parallelism stays off until you turn it on.
 
     [[part.section.row]]
     keys = ["AGENTCC_HARNESS_API_KEY"]
-    default = "empty (falls back to `AGENTCC_INTERNAL_API_KEY`)"
+    default = "empty"
     setups = ["S", "D", "H"]
-    text = "Platform-owned gateway key for sandbox authoring."
+    text = "Platform-owned gateway key for hosted sandboxes, scoped to the harness's models. Set it on the backend and the simulation-runner worker. The worker refuses hosted runs without it, and the backend sends the model calls of agent readings and the reviewed scenario writer to the gateway with it. Neither falls back to `AGENTCC_INTERNAL_API_KEY`."
 
     [[part.section.row]]
     keys = ["AGENTCC_REQUIRE_EPHEMERAL_SANDBOX_KEY"]
-    default = "`false` on self-hosted installs; `true` when `CLOUD_DEPLOYMENT` names a Future AGI Cloud region"
+    default = "`false` on self-hosted installs; `true` when `CLOUD_DEPLOYMENT` names a Future AGI Cloud region with per-run keys configured"
     setups = ["S", "D", "H"]
-    text = "What a hosted sandbox launch does when its per-run gateway key (minted through `AGENTCC_ADMIN_TOKEN`, scoped to the run's models, spend-capped, revoked when the run ends) cannot be minted. Off, the launch still starts: normal builds, certify/prove validations and release runs fall back to the shared `AGENTCC_HARNESS_API_KEY`, and launches that place no calls use a per-run reading token. On (`true`, `1`, `yes` or `on`), the launch is refused with HTTP `503` (`sandbox_ephemeral_key_unavailable`, `sandbox_ephemeral_key_org_required` or `sandbox_ephemeral_key_issue_failed`), whether or not it places calls, and never falls back to `AGENTCC_HARNESS_API_KEY`. Unset or blank, it follows the deployment: on when `CLOUD_DEPLOYMENT` names a Future AGI Cloud region, off on a self-hosted install, where no platform organization may resolve. Any other value wins in either direction, so `false` turns it off on Cloud. Turn it on for hosted or multi-tenant self-hosted installs, where sandboxes run code you do not control. Set it on the backend and the simulation-runner worker. Before turning it on, set `AGENTCC_ADMIN_TOKEN` on both, make sure a platform organization resolves (`RL_METERING_PLATFORM_ORG_ID`, or an active stored gateway key matching `AGENTCC_HARNESS_API_KEY`), and leave `AGENTCC_SANDBOX_EPHEMERAL_KEYS` on (the default): with it off no per-run key is minted, so calling launches are refused."
+    text = "What a hosted sandbox launch does when its per-run gateway key (minted through `AGENTCC_ADMIN_TOKEN`, scoped to the run's models, spend-capped, revoked when the run ends) cannot be minted. Off, the launch still starts: normal builds, certify/prove validations and release runs fall back to the shared `AGENTCC_HARNESS_API_KEY`, and launches that place no calls use a per-run reading token. On (`true`, `1`, `yes` or `on`), the launch is refused with HTTP `503` (`sandbox_ephemeral_key_unavailable`, `sandbox_ephemeral_key_org_required` or `sandbox_ephemeral_key_issue_failed`), whether or not it places calls, and never falls back to `AGENTCC_HARNESS_API_KEY`. Unset or blank, it follows the deployment: off on a self-hosted install, where no platform organization may resolve; on when `CLOUD_DEPLOYMENT` names a Future AGI Cloud region and `RL_METERING_PLATFORM_ORG_ID` or `AGENTCC_SANDBOX_EPHEMERAL_KEYS` is set. With none of the three set, a Cloud region mints no per-run key and builds, runs and chats use `AGENTCC_HARNESS_API_KEY`. Any other value wins in either direction, so `false` turns it off on Cloud. Turn it on for hosted or multi-tenant self-hosted installs, where sandboxes run code you do not control. Set it on the backend and the simulation-runner worker. Before turning it on, set `AGENTCC_ADMIN_TOKEN` on both, make sure a platform organization resolves (`RL_METERING_PLATFORM_ORG_ID`, or an active stored gateway key matching `AGENTCC_HARNESS_API_KEY`), and leave `AGENTCC_SANDBOX_EPHEMERAL_KEYS` on (the default): with it off no per-run key is minted, so calling launches are refused."
 
     [[part.section.row]]
     keys = ["SIMULATOR_LLM_PROVIDER", "SIMULATOR_LLM_MODEL"]
@@ -1681,6 +1688,12 @@ matters in an image built with a PostHog key.
     text = "Microsoft sign-in: a multi-tenant Entra app registration (the `common` endpoint). Redirect URI: `<API URL>/saml2_auth/microsoft/callback/`. Helm: `auth.microsoft`."
 
     [[part.section.row]]
+    keys = ["SSO_LEGACY_TOKEN_REDIRECT_ENABLED"]
+    default = "`true`"
+    setups = ["S", "D", "H"]
+    text = "Temporary, for the upgrade to one-time sign-in codes; it will be removed in a later release. A Google, GitHub, Microsoft or SAML sign-in started by a page loaded before the upgrade ends with the session token in the address (`?sso_token`), the only form that page reads. A sign-in started by the upgraded page always ends with a one-time code. Set `false` once the upgraded web app is fully deployed: every sign-in then ends with a one-time code, also from a page opened before the upgrade, because the sign-in returns the browser to the upgraded web app. Set it back to `true` before returning to an earlier web app. The backend logs `sso_legacy_token_redirect` each time the old form is used. Any value other than true/false (or 1/0, yes/no, on/off) refuses to start."
+
+    [[part.section.row]]
     keys = ["ADMIN_ENABLED"]
     default = { S = "`false`", D = "`false`", H = "`true`" }
     setups = ["S", "D", "H"]
@@ -1697,7 +1710,8 @@ matters in an image built with a PostHog key.
   body = '''
 SAML is SP-initiated: sign-in starts on the Future AGI login page, and an
 unsolicited (IdP-initiated) response is refused. The service refuses invalid
-values for these settings at startup. Deploy the backend and frontend together.
+values for these settings at startup. Deploy the backend first, then the
+frontend.
 '''
 
     [[part.section.row]]
@@ -2016,7 +2030,7 @@ executor port on `0.0.0.0` (only its `app` HTTP/collector gateway and `serving` 
     keys = ["FI_UI_BIND"]
     default = "`127.0.0.1`"
     setups = ["S", "D"]
-    text = "Host bind address for `FRONTEND_PORT` in `docker-compose.yml`, `docker-compose.distributed.yml` and `docker-compose.frontend.yml`. Defaults to loopback (`127.0.0.1`); set `0.0.0.0` to expose the UI on all host interfaces."
+    text = "Host bind address for `FRONTEND_PORT` in `docker-compose.yml`, `docker-compose.distributed.yml` and `docker-compose.frontend.yml`. Defaults to loopback (`127.0.0.1`) when unset; set `0.0.0.0` to expose the UI on all host interfaces. Set but empty (`FI_UI_BIND=`), it means every IPv4 and IPv6 interface: `./bin/install` and `./bin/update apply` write it that way to keep an upgraded install that was reachable from other machines."
 
     [[part.section.row]]
     keys = ["BACKEND_PORT"]
@@ -2034,7 +2048,7 @@ executor port on `0.0.0.0` (only its `app` HTTP/collector gateway and `serving` 
     keys = ["FI_GATEWAY_BIND"]
     default = "`127.0.0.1`"
     setups = ["S", "D"]
-    text = "Host bind address for `AGENTCC_GATEWAY_PORT`. Defaults to loopback (`127.0.0.1`); set `0.0.0.0` to expose the gateway on all host interfaces."
+    text = "Host bind address for `AGENTCC_GATEWAY_PORT`. Defaults to loopback (`127.0.0.1`) when unset; set `0.0.0.0` to expose the gateway on all host interfaces. Set but empty, it means every IPv4 and IPv6 interface, as for `FI_UI_BIND`."
 
     [[part.section.row]]
     keys = ["FI_COLLECTOR_OTLP_PORT"]
@@ -2521,6 +2535,12 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
     text = "ClickHouse cluster whose replicas `ch_trace_retention` checks for pending mutations and free disk before each delete; the name `ch25_apply_schema --cluster` uses. Leave empty on a single node."
 
     [[part.section.row]]
+    keys = ["RETENTION_ENFORCE_PLAN_WINDOWS"]
+    default = "`false`"
+    setups = ["S", "D", "H"]
+    text = "Only has an effect on Future AGI Cloud: `true` lets two daily jobs, `org-data-retention-enforcement` and `agentcc-log-retention`, also expire eval results and gateway request logs past the window that comes with an organization's plan. A self-hosted install never applies a plan window, whatever this is set to. There, and with `false`, the two jobs act only on a window an organization chose: a saved retention policy, or `privacy.retention.request_log_days` in the gateway's organization config. Expired eval results and request logs are marked deleted and disappear from the product; their database rows stay. Expired simulation recordings are different: `org-data-retention-enforcement` deletes their audio files, and only for a chosen window. On Future AGI Cloud a separate daily job, `retention-soft-delete`, marks data past the plan's window deleted whatever this is set to; with `true` it also empties the text of Topics readings and saved change explanations read from traces older than that window, which cannot be restored. Helm: `config.extraEnv`."
+
+    [[part.section.row]]
     keys = ["MINIO_ROOT_USER"]
     default = "`futureagi`"
     setups = ["S", "D", "H"]
@@ -2542,7 +2562,7 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
     keys = ["PRIVATE_STORAGE_BUCKET"]
     default = "empty in both compose files (passes your `.env` value through; empty = unset); the app defaults to `futureagi-private` on bundled MinIO, and bundled Helm sets `futureagi-private`; external S3/MinIO: unset falls back to `UPLOAD_BUCKET_NAME` for one release with an error log; external GCS: required (fails closed)"
     setups = ["S", "D", "H"]
-    text = "Dedicated private object-storage bucket with no public or anonymous access for agent source archives, harness artifacts, knowledge-base documents, Falcon attachments and RL logs. Must differ from `UPLOAD_BUCKET_NAME`. Bundled MinIO creates this bucket privately on startup. Helm: `objectStorage.privateBucket`."
+    text = "Dedicated private object-storage bucket with no public or anonymous access for agent source archives, harness artifacts, knowledge-base documents, Falcon attachments and RL logs. With `STORAGE_BACKEND=gcs` it also holds the files of one-off Observe exports, which are not offered without it. Must differ from `UPLOAD_BUCKET_NAME`. Bundled MinIO creates this bucket privately on startup. Helm: `objectStorage.privateBucket`."
 
     [[part.section.row]]
     keys = ["PRIVATE_STORAGE_LEGACY_FALLBACK"]
@@ -2682,15 +2702,15 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
 
     [[part.section.row]]
     keys = ["API_MAX_PAGE_SIZE"]
-    default = "`200`"
+    default = "`1000`"
     setups = ["S", "D", "H"]
-    text = "Maximum page size returned by API list endpoints (`common.utils.page_limits`). Larger requested `page_size` or `limit` values are clamped to this cap, except endpoints whose published contract sets a higher explicit cap. Non-positive or non-numeric values fall back to `200`."
+    text = "Maximum page size returned by API list endpoints (`common.utils.page_limits`). Larger requested `page_size` or `limit` values are clamped to this cap, except on endpoints that set their own cap. Non-positive or non-numeric values fall back to `1000`."
 
     [[part.section.row]]
     keys = ["CORS_ALLOWED_ORIGINS"]
     default = "empty: the UI's origin once `FRONTEND_URL` or `APP_URL` names a public host, else any origin"
     setups = ["S", "D", "H"]
-    text = "Browser origins allowed to call the API, comma-separated (e.g. `https://app.example.com`). Setting it turns off allow-all; `*` keeps any origin. Empty: once `FRONTEND_URL` or `APP_URL` names a host other than `localhost` or a loopback address, only the UI's origins and the API's own (`BASE_URL`) are allowed, plus the usual dev-server origins while `ENV_TYPE` is `local`; with only the loopback default (`APP_URL=localhost:<port>`) any origin is allowed and the backend logs a warning, so a UI served from another host or port keeps working. Helm: `config.corsAllowedOrigins`."
+    text = "Browser origins allowed to call the API, comma-separated (e.g. `https://app.example.com`). Setting it turns off allow-all; `*` keeps any origin. Empty: once `FRONTEND_URL` or `APP_URL` names a host other than `localhost` or a loopback address, only the UI's origins, those in `EXTRA_CSRF_ORIGINS` and the API's own (`BASE_URL`) are allowed, plus the usual dev-server origins while `ENV_TYPE` is `local`; with only the loopback default (`APP_URL=localhost:<port>`) any origin is allowed and the backend logs a warning, so a UI served from another host or port keeps working. Helm: `config.corsAllowedOrigins`."
 
     [[part.section.row]]
     keys = ["CORS_ALLOWED_ORIGIN_REGEXES"]
@@ -2702,7 +2722,7 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
     keys = ["EXTRA_CSRF_ORIGINS"]
     default = "empty"
     setups = ["S", "D", "H"]
-    text = "Extra trusted CSRF origins, comma-separated."
+    text = "Further addresses the UI is opened at, comma-separated full origins (`https://ui2.example.com`, or `https://*.example.com`). They may sign in, and while `CORS_ALLOWED_ORIGINS` and `CORS_ALLOWED_ORIGIN_REGEXES` are empty the API accepts browsers from them too. Helm: `config.extraCsrfOrigins`, with each address written out: the chart copies them into `CORS_ALLOWED_ORIGINS`, where a wildcard matches nothing."
 
     [[part.section.row]]
     keys = ["FI_REFRESH_COOKIE_SAMESITE"]
@@ -2783,10 +2803,28 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
     text = "Secret the LLM gateway and the app share for MCP connectors: at least 32 bytes, and never the same value as an admin token. With it and the gateway's `mcp.django.base_url` (or `AGENTCC_MCP_DJANGO_BASE_URL`) set, a call on a per-user MCP server runs with the caller's own upstream token, which the gateway fetches from the app as the call is sent, and connect links are sealed with a key derived from it. The gateway also sends it as `X-Agentcc-MCP-Internal` when it loads managed MCP tool prices from the app. Empty: per-user MCP servers refuse their calls and shared OAuth MCP servers do not connect. Set without a base URL, or shorter than 32 bytes, the gateway does not start. Helm: the key of that name in the chart's app Secret, or in `secrets.existingSecret` when that is set (optional there)."
 
     [[part.section.row]]
+    keys = ["AGENTCC_CONNECTORS_RUNTIME_URL", "AGENTCC_CONNECTORS_RUNTIME_ADDR"]
+    default = "unset"
+    setups = ["S", "D", "H"]
+    text = "Address of the connectors runtime, a second program in the gateway image (`/app/agentcc-connectors --addr :8090`) that serves the connector apps Future AGI built on a vendor's REST API, such as Jira, Confluence, Shopify and Twilio. Neither the Compose files nor the Helm chart's values start it: run it yourself, next to the gateway and from the same image. The app reads the URL, for example `http://agentcc-connectors:8090`; the LLM gateway reads the address without the scheme, `agentcc-connectors:8090`, with the same host and port. Over plain `http` the host must be one word without dots. Let only the gateway reach the runtime. Without the URL, the connector catalog shows these apps as not available; without the address, the gateway refuses to call the runtime."
+
+    [[part.section.row]]
+    keys = ["AGENTCC_REST_RUNTIME_CONFIGURED"]
+    default = "unset"
+    setups = ["S", "D", "H"]
+    text = "Optional. `false` says that there is no connectors runtime. The connector catalog shows the apps that need it as not available either way while `AGENTCC_CONNECTORS_RUNTIME_URL` is unset. Ignored while that URL is set."
+
+    [[part.section.row]]
     keys = ["AGENTCC_PLATFORM_EVAL_ORIGINS"]
     default = "the gateway's control plane URL, `BASE_URL` when set, and `https://api.futureagi.com`; Helm adds the API URL"
     setups = ["S", "D", "H"]
     text = "Comma-separated origins (`scheme://host[:port]`) of this install's own evaluation API. The API names its own `BASE_URL` in each organization's Future AGI guardrail, so when that guardrail's base URL is exactly one of these origins the gateway connects to it the way it does for its own checks, even on a loopback or private address, still with the organization's keys only. A Docker install's gateway reads `BASE_URL` from the same `.env` as the API, so an install whose `BASE_URL` is a LAN address needs nothing more. Every other address an organization sets follows `AGENTCC_ALLOW_PRIVATE_PROVIDER_URLS`. `localhost`, every `127.x.x.x` address and `::1` count as the same host."
+
+    [[part.section.row]]
+    keys = ["AGENTCC_PLATFORM_BYOK_ROUTING_ENABLED"]
+    default = "`false`"
+    setups = ["S", "D", "H"]
+    text = "`true` (or `1`, `yes`, `on`) sends evaluations, Run Prompt columns, experiments and the prompt playground that run on an organization's own provider key through that organization's AI Gateway. Its gateway budgets, rate limits and guardrails then apply to them and can refuse them, their cost counts toward its gateway budgets, they appear in its request logs, and the gateway's time limits (60 seconds with the shipped configuration) cut off a slower call, which is then sent again directly to the provider. Off, these calls go straight to the provider. Credentials with several fields and custom models always go direct. Set it on the API and every worker. Helm: set it with `config.extraEnv`."
 
     [[part.section.row]]
     keys = ["FALCON_MCP_ALLOW_PRIVATE_URLS"]
@@ -2795,10 +2833,16 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
     text = "`true` lets Falcon AI MCP connectors, and the OAuth endpoints their servers advertise, use addresses on private networks (RFC 1918 addresses, Docker service names, single-label and `.internal` host names), for an install whose MCP servers run beside it. Loopback and link-local addresses stay refused. Anyone who can add a connector can then reach every service on that network, so turn it on only when they are all trusted."
 
     [[part.section.row]]
+    keys = ["CUSTOM_MODEL_DENY_PRIVATE_ENDPOINTS"]
+    default = "`false`"
+    setups = ["S", "D"]
+    text = "`true` refuses OpenAI-compatible and Azure custom models whose API base is on a private network (RFC 1918 addresses, Docker service names, single-label and `.internal` host names). By default a self-hosted install allows them, for a model server that runs beside it, so anyone who can add a custom model can reach every service on that network; set it to `true` when they are not all trusted. Read by the API and the workers. `true` also keeps Falcon AI MCP connectors on public addresses, whatever `FALCON_MCP_ALLOW_PRIVATE_URLS` says. Loopback, link-local and cloud metadata addresses stay refused either way."
+
+    [[part.section.row]]
     keys = ["INTEGRATIONS_ALLOW_PRIVATE_HOST_URLS"]
     default = "`false`"
     setups = ["S", "D"]
-    text = "`true` lets integration connections (a self-hosted Langfuse or PostHog) use host URLs on private networks (RFC 1918 addresses, Docker service names, single-label and `.internal` host names), for an install whose Langfuse or PostHog runs beside it. Loopback, link-local and cloud metadata addresses stay refused. Anyone who can add an integration can then reach every service on that network, so turn it on only when they are all trusted."
+    text = "`true` lets integration connections (a self-hosted Langfuse or PostHog) use host URLs on private networks (RFC 1918 addresses, Docker service names, single-label and `.internal` host names), for an install whose Langfuse or PostHog runs beside it. SDK evaluations that write their scores to a self-hosted Langfuse may use such addresses while this is unset; `false` refuses them there too. Loopback, link-local and cloud metadata addresses stay refused. Anyone who can add an integration can then reach every service on that network, so turn it on only when they are all trusted."
 
     [[part.section.row]]
     keys = ["AGENTCC_HTTP_ENABLED"]
@@ -2852,7 +2896,7 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
     keys = ["FRONTEND_HTTP_PORT"]
     default = "`8080`"
     setups = ["D", "H"]
-    text = "Dashboard HTTP port in the container. nginx runs as uid 101, so pick a port above 1023 where the runtime does not let unprivileged users bind lower ones."
+    text = "Dashboard HTTP port in the container; it must be the container port that your Compose file publishes. nginx runs as uid 101, so pick a port above 1023 where the runtime does not let unprivileged users bind lower ones. Where it does, as Docker does, the image also answers on port 80, which the Compose files of v1.68 and earlier publish."
 
     [[part.section.row]]
     keys = ["FRONTEND_TLS_ENABLED"]
@@ -2957,6 +3001,12 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
     text = "Mark a run summary or Fix My Agent job failed when its worker dies. Turn on only after every worker runs this release; before rolling workers back, turn it off and wait out the longest job (about two hours)."
 
     [[part.section.row]]
+    keys = ["AGENT_EVAL_CONTEXT_DIGEST_PLAYGROUND", "AGENT_EVAL_CONTEXT_DIGEST_TASKS"]
+    default = "`true` and `false`"
+    setups = ["S", "D", "H"]
+    text = "Whether an agent evaluator that reads trace or session data is also given a shortened copy of what the spans received and returned, tool calls first: the first setting for Test in the evaluation editor (app), the second for evaluation tasks (app and all workers). At the defaults, Test and a task can score the same trace differently. Turning the second on changes the scores and model cost of tasks you already run. Turning the first off only removes the copy from Test; Test still gets the list of the trace's spans, which a task on single spans does not."
+
+    [[part.section.row]]
     keys = ["EVAL_ONLY_RERUN_OWNER_STAMP_ENABLED"]
     default = "`false`"
     setups = ["S", "D", "H"]
@@ -2966,13 +3016,20 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
     keys = ["FI_MODEL_HUB_CREDENTIAL_WRITE_FERNET"]
     default = "unset: Fernet writes (legacy encoding only without a persistent key)"
     setups = ["S", "D", "H"]
-    text = "Model Hub provider, secret and custom model credentials are written as `enc::` Fernet ciphertext sealed with `INTEGRATION_ENCRYPTION_KEY` by default, and the post-rollout step (`manage.py reconcile_oss_upgrade_data --phase post-rollout`, run by every install) converts credentials stored in the legacy salted base64. Both formats remain readable. Set `false` only as an opt-out while pods from a release that cannot read `enc::` still run during a rolling upgrade, then unset it. `true` forces Fernet writes and refuses to save a credential without a persistent, valid key; unset, a missing or invalid key keeps the legacy encoding and logs a warning. Before rolling back to a release that cannot read `enc::`, set `false` and run `manage.py encrypt_provider_credentials --reverse`."
+    text = "Model Hub provider, secret and custom model credentials are written as `enc::` Fernet ciphertext sealed with `INTEGRATION_ENCRYPTION_KEY` by default, and the post-rollout step (`manage.py reconcile_oss_upgrade_data --phase post-rollout`, run by every install) converts credentials stored in the legacy salted base64. Both formats remain readable. Set `false` only as an opt-out while pods from a release that cannot read `enc::` still run during a rolling upgrade, then unset it. While it is `false`, a gateway webhook that is created or edited also keeps a clear copy of its headers and signing secret, the only one v1.68.0 and older deliver from. `true` forces Fernet writes and refuses to save a credential without a persistent, valid key; unset, a missing or invalid key keeps the legacy encoding and logs a warning. Before rolling back to a release that cannot read `enc::`, set `false` and run `manage.py encrypt_provider_credentials --reverse`."
 
     [[part.section.row]]
     keys = ["ERROR_LOCALIZER_BACKEND"]
     default = { S = "`legacy`", "D H" = "`claude_agent_sdk`" }
     setups = ["S", "D", "H"]
     text = "Which error localizer explains a failed eval. `claude_agent_sdk` needs the `localizer` extra, which Standalone's slim image leaves out ([Backend variants](/docs/self-hosting/images#backend-variants)); `legacy` is the original localizer and cannot localize simulation call audio."
+
+    [[part.section.row]]
+    keys = ["PLATFORM_AI_PRICES_AT"]
+    default = "`current` on self-hosted installs; `2026-12-31T23:59:59+00:00` when `CLOUD_DEPLOYMENT` names a Future AGI Cloud region"
+    setups = ["S", "D", "H"]
+    text = "The latest instant whose model prices the platform's own AI features charge: error localization, synthetic data, auto annotation, scenario generation, tool evaluations, prompt improvement, the Error Feed scanner and its analysis, Falcon AI chat, environment builds, and evaluations that charge model cost. A price step dated later in `price_schedule.json` does not reach them; the LLM gateway, trace costs and prompt runs follow the schedule. `current` follows it everywhere. An ISO-8601 date and time; a value without an offset is UTC, and anything else stops the start. Blank means the default. Set the same value on the backend and every worker."
+    audience = "internal"
 
     [[part.section.row]]
     keys = ["EXACT_AGGREGATION_TASK_QUEUE"]
@@ -3009,6 +3066,12 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
     default = "`http://code-executor:8060` (dedicated nsjail container)"
     setups = ["S"]
     text = "Where code evals run. Defaults to the dedicated non-privileged `code-executor` container (which runs Python and JavaScript). Point it at your own executor only if you run one."
+
+    [[part.section.row]]
+    keys = ["CODE_EXECUTOR_ALLOW_NETWORK"]
+    default = "empty (code evals have no network)"
+    setups = ["S", "D"]
+    text = "`true` lets code evals in `code-executor` reach public addresses on `CODE_EXECUTOR_EGRESS_PORTS`; private, loopback and metadata addresses stay blocked. Set it in `.env` and run `docker compose up -d`. Helm: `codeExecutor.allowInternetEgress`. See [INSTALLATION.md](repo:INSTALLATION.md#code-evals-and-the-sandbox)."
 
     [[part.section.row]]
     keys = ["CODE_EXECUTOR_EGRESS_PORTS"]
@@ -3124,9 +3187,8 @@ database, override `PG_HOST`, `PGBOUNCER_HOST` or `CH_HOST` in a
 Jev evals run on every edition, always on the organization's own TypeSafe key.
 Instant eval and Insights need an Enterprise license that lists `instant_eval`
 and `insights`; Future AGI Cloud plans include them. The API and the workers
-read these keys, except `VITE_INSIGHTS_HUB`, `VITE_TOPICS_TAB`,
-`VITE_TOPICS_EXPLORE` and `VITE_WHY_EXPLAINER`, which the frontend reads at
-container start (or when its image is built).
+read these keys, except those that start with `VITE_`, which the frontend reads
+at container start (or when its image is built).
 '''
 
     [[part.section.row]]
@@ -3214,6 +3276,18 @@ container start (or when its image is built).
     text = "Enable continuous Topics on the backend and Temporal workers with TOPICS_LIVE, and on the frontend with VITE_TOPICS_LIVE. Requires the Insights entitlement, Topics tab, and explore views. Each project must opt in separately. Turning off the flags does not delete stored topics."
 
     [[part.section.row]]
+    keys = ["VITE_TOPICS_CLOSE_LOOP"]
+    default = "`off`"
+    setups = ["S", "D", "H"]
+    text = "`on`, `true` or `1` (any case) shows the fix plan on a report's topic page while the explore views (`VITE_TOPICS_EXPLORE`) are off; with them on it is always there. Needs `VITE_TOPICS_TAB`. Written into the UI's `config.js` at container start."
+
+    [[part.section.row]]
+    keys = ["ASK_VERSION_SPLIT"]
+    default = "`off`"
+    setups = ["S", "D", "H"]
+    text = "`on` (or `true`, `1`) keeps the prompt version of each row an Instant eval run reads, so a question asked from the change explainer compares that version's answers with the others'. Off, it compares the answers before and after the change. Only runs started while it is on have versions. Set it on the API and workers. Ignored when `CLOUD_DEPLOYMENT` names a Future AGI Cloud region, which reads the `askVersionSplit` flag instead."
+
+    [[part.section.row]]
     keys = ["TOPICS_MAX_UNITS_PER_DAY"]
     default = "`20000`"
     setups = ["S", "D", "H"]
@@ -3259,7 +3333,7 @@ container start (or when its image is built).
     keys = ["VITE_WHY_EXPLAINER"]
     default = "`off`"
     setups = ["S", "D", "H"]
-    text = "`on`, `true` or `1` (any case) turns on the change explainer page under the Insights hub's Reports tab, but only while the hub is on as well (see `VITE_INSIGHTS_HUB`). Written into the UI's `config.js` at container start (`frontend/docker-entrypoint.sh`), overriding any `--build-arg VITE_WHY_EXPLAINER` value baked into the image (Distributed: set it on `frontend` in a compose override; Standalone: set it on `app` in a compose override; Helm: `frontend.extraEnv`). Off leaves the change explainer hidden unless an initialized PostHog client turns on the `whyExplainer` flag for the organization. Self-hosted installs that turn this on must set `WHY_EXPLAINER` to `on` as well, or recording release markers and saving explanations answer 404. The page keeps the Insights capability check, and the API still authorizes every read."
+    text = "`on`, `true` or `1` (any case) turns on the change explainer page under the Insights hub's Reports tab, but only while the hub and its Topics tab are on as well (see `VITE_INSIGHTS_HUB` and `VITE_TOPICS_TAB`). Written into the UI's `config.js` at container start (`frontend/docker-entrypoint.sh`), overriding any `--build-arg VITE_WHY_EXPLAINER` value baked into the image (Distributed: set it on `frontend` in a compose override; Standalone: set it on `app` in a compose override; Helm: `frontend.extraEnv`). Off leaves the change explainer hidden unless an initialized PostHog client turns on the `whyExplainer` flag for the organization. Self-hosted installs that turn this on must set `WHY_EXPLAINER` to `on` as well, or recording release markers and saving explanations answer 404. The page keeps the Insights capability check, and the API still authorizes every read."
 
     [[part.section.row]]
     keys = ["INSIGHTS_HUB"]
@@ -3747,6 +3821,10 @@ except where a row says otherwise.
     [[part.section.row]]
     keys = ["HOSTED_RUNNER_MAX_DURATION_SECONDS"]
     text = "Retired: no code reads it. Use `HOSTED_RUNNER_MAX_WALLCLOCK_SECONDS`."
+
+    [[part.section.row]]
+    keys = ["HUGGINGFACE_API_TOKEN"]
+    text = "Retired: setting it has no effect. Hugging Face dataset imports use the Hugging Face key each organization saves in the app, under AI Providers in Settings, and call the Hub without a token when there is none."
 
     [[part.section.row]]
     keys = ["CH25_DROP_LEGACY_CDC_CHAIN"]

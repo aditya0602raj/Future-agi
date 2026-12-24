@@ -5,11 +5,12 @@ import importlib.util
 import json
 import math
 import re
-from datetime import timedelta
+from datetime import UTC, timedelta
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
+from django.conf import settings
 from django.db import transaction
 from django.db.models import Max
 from django.utils import timezone
@@ -21,9 +22,16 @@ from rest_framework.exceptions import (
 )
 
 from accounts.omega_rate_window import Window, take, window_key
+from model_hub.models.choices import CellStatus, SourceChoices
 from model_hub.models.dataset_imports import DatasetImportJob, DatasetImportSource
 from model_hub.models.dataset_versions import DatasetVersion
 from model_hub.models.develop_dataset import Cell, Row
+from model_hub.services.dataset_schema import (
+    SchemaMismatch,
+    check_added_rows,
+    check_edited_cells,
+)
+from model_hub.services.dataset_share import require_saved_edit
 from model_hub.services.row_generation import (
     encode_value,
     for_dataset,
@@ -209,15 +217,13 @@ def generation_config(dataset, columns, source):
     if source["basis"] == "rows":
         config["reference_row_ids"] = source["row_ids"]
     elif source["basis"] == "all":
+        # The generator takes at most 50 reference rows; the form says that it
+        # reads the first rows, up to 50.
         ids = list(
             Row.no_workspace_objects.filter(dataset=dataset, deleted=False)
             .order_by("order", "id")
-            .values_list("id", flat=True)[:51]
+            .values_list("id", flat=True)[:50]
         )
-        if len(ids) > 50:
-            raise ValidationError(
-                "Select at most 50 saved reference rows instead of all rows."
-            )
         if not ids:
             raise ValidationError(
                 "Describe rows to generate or select saved reference rows."
@@ -240,9 +246,10 @@ def copied_rows(source_dataset, source):
     ids = list(rows.values_list("id", flat=True)[:101])
     if len(ids) > 100:
         raise ValidationError("Select at most 100 rows per import batch.")
+    # A failed cell holds an error, not data: its copy stays empty.
     cells = Cell.no_workspace_objects.filter(
         dataset=source_dataset, row_id__in=ids, column__in=columns, deleted=False
-    )
+    ).exclude(status=CellStatus.ERROR.value)
     values = {}
     size = 0
     for row_id, column_id, value in cells.values_list(
@@ -445,6 +452,38 @@ def _session_export(project, ids):
     return rows
 
 
+TASK_TITLE_CHARS = 80
+
+
+def _opening_text(value):
+    """The first message a person sent, as plain text; None when there is none."""
+    from tracer.services.dataset_bulk import unwrap_single_key_text_envelope
+
+    value = unwrap_single_key_text_envelope(value)
+    if isinstance(value, str):
+        return value.strip() or None
+    messages = value.get("messages") if isinstance(value, dict) else value
+    for message in messages if isinstance(messages, list) else []:
+        if (
+            isinstance(message, dict)
+            and message.get("role") in ("user", "human", "customer")
+            and isinstance(message.get("content"), str)
+        ):
+            return message["content"].strip() or None
+    return None
+
+
+def _task_value(name, opening):
+    """``title`` and ``instruction`` of a task row, both from its opening input."""
+    text = _opening_text(opening)
+    if name == "instruction":
+        return text or opening
+    title = " ".join((text or "").split())
+    if len(title) > TASK_TITLE_CHARS:
+        title = title[: TASK_TITLE_CHARS - 1].rstrip() + "…"
+    return title or None
+
+
 def _session_value(values, column, expected):
     name = column.name.lower()
     turns = values.get("turns") or []
@@ -452,6 +491,8 @@ def _session_value(values, column, expected):
         if expected == "production_output" and turns:
             return turns[-1].get("output")
         return None
+    if name in ("title", "instruction"):
+        return _task_value(name, turns[0].get("input")) if turns else None
     if name in ("question", "prompt", "input"):
         return turns[0].get("input") if turns else None
     if name in ("response", "output"):
@@ -522,6 +563,10 @@ def skip_duplicates(dataset, items, dedupe):
     return kept, skipped
 
 
+# Every other source is a prompt, an evaluation or a step that fills its column.
+PLAIN_COLUMN = SourceChoices.OTHERS.value
+
+
 def map_rows(rows, columns, data):
     mapping = {item["target"]: item["from"] for item in data.get("mapping", [])}
     if len(mapping) != len(data.get("mapping", [])) or set(mapping) - {
@@ -539,6 +584,12 @@ def map_rows(rows, columns, data):
                 if rule["field"] not in values:
                     raise ValidationError("Mapping source field not found.")
                 value = values[rule["field"]]
+            elif (
+                data["source"]["kind"] in ("traces", "sessions")
+                and getattr(column, "source", PLAIN_COLUMN) != PLAIN_COLUMN
+            ):
+                # A production value here would pass for the column's own result.
+                value = None
             elif data["source"]["kind"] == "traces":
                 field = {
                     "question": "input",
@@ -554,6 +605,8 @@ def map_rows(rows, columns, data):
                         "output" if data["expected"] == "production_output" else None
                     )
                 value = values.get(field)
+                if column.name.lower() in ("title", "instruction"):
+                    value = _task_value(column.name.lower(), values.get("input"))
             elif data["source"]["kind"] == "sessions":
                 value = _session_value(values, column, data["expected"])
             else:
@@ -594,6 +647,9 @@ def map_rows(rows, columns, data):
 
 BASIS = ["description", "rows", "all", "kb"]
 MATCH_MAX_ITEMS = 5000
+# Roots per content read: their span and trace ids are part of the statement text,
+# which ClickHouse limits in size.
+MATCH_READ_BATCH = 1000
 MATCH_MAX_ROWS = 10000
 MATCH_LISTED = 50
 MATCH_WINDOWS = {
@@ -615,64 +671,125 @@ def _condition_holds(condition, metadata):
     return wanted in found
 
 
-def trace_match_items(request, project, source):
-    """The root span of each trace the source selects: id, input, metadata, session.
+def _utc(value):
+    """ClickHouse hands back UTC datetimes without a timezone."""
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
 
-    One bounded read of the project's own spans; a source that selects more than
-    MATCH_MAX_ITEMS traces is refused, never cut short."""
-    from tracer.services.clickhouse.v2 import get_reader
+
+def trace_match_items(request, project, source, *, sides=("input", "output")):
+    """The root span of each trace the source selects: ids, metadata, session and
+    the ``sides`` of its content the caller uses.
+
+    The project's own roots are listed by id first and only those spans are then
+    read, all within one wall. A source that selects more than MATCH_MAX_ITEMS
+    traces is refused, never cut short."""
+    from tracer.services.clickhouse.read_budget import (
+        ReadDeadline,
+        is_read_budget_error,
+    )
+    from tracer.services.clickhouse.v2 import reader_with_server_cap
+    from tracer.services.clickhouse.v2.trajectory_hydration import (
+        require_full_content,
+    )
 
     filters = source.get("filters") or {}
-    since = timezone.now() - MATCH_WINDOWS[filters.get("window", "7d")]
-    where = [
-        "project_id = %(project)s",
-        "org_id = %(org)s",
-        "parent_span_id = ''",
-        "is_deleted = 0",
-    ]
+    # These select the rows, so child spans are never grouped. An update can give
+    # a root a parent; the content read below sees that and drops it. The rest is
+    # checked on the newest version only: filtered earlier, a deleted or changed
+    # span would come back as an older version.
+    keys = ["project_id = %(project)s", "parent_span_id = ''"]
+    newest = ["root_deleted = 0", "root_org = toUUID(%(org)s)"]
     params: dict[str, Any] = {
         "project": str(project.id),
         "org": str(project.organization_id),
+        "limit": MATCH_MAX_ITEMS + 1,
     }
     if source.get("trace_ids"):
-        where.append("trace_id IN %(trace_ids)s")
+        keys.append("trace_id IN %(trace_ids)s")
         params["trace_ids"] = tuple(str(value) for value in source["trace_ids"])
     else:
-        where.append("start_time >= %(since)s")
-        params["since"] = since
+        since = timezone.now() - MATCH_WINDOWS[filters.get("window", "7d")]
+        params["since"] = since.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+        bound = "toDateTime64(%(since)s, 6, 'UTC')"
+        keys.append(f"toDate(start_time) >= toDate({bound})")
+        keys.append(f"toStartOfHour(start_time) >= toStartOfHour({bound})")
+        newest.append(f"root_start >= {bound}")
     if source.get("project_version"):
-        where.append("project_version_id = %(version)s")
+        newest.append("root_project_version = toUUID(%(version)s)")
         params["version"] = str(source["project_version"])
-    with get_reader() as reader:
-        rows = reader._client.query(
-            "SELECT id, trace_id, input, toJSONString(metadata), "
-            "toString(trace_session_id), start_time FROM spans FINAL WHERE "
-            + " AND ".join(where)
-            + " ORDER BY start_time, id LIMIT %(limit)s",
-            parameters={**params, "limit": MATCH_MAX_ITEMS + 1},
-        ).result_rows
-    if len(rows) > MATCH_MAX_ITEMS:
+    sql = (
+        "SELECT id, trace_id, toString(root_session), root_start FROM ("
+        " SELECT id, trace_id,"
+        # A tuple keeps a newest NULL: argMax skips NULL values themselves.
+        " argMax(tuple(trace_session_id), _version).1 AS root_session,"
+        " argMax(tuple(project_version_id), _version).1 AS root_project_version,"
+        " argMax(tuple(org_id), _version).1 AS root_org,"
+        " argMax(start_time, _version) AS root_start,"
+        " argMax(is_deleted, _version) AS root_deleted"
+        f" FROM spans WHERE {' AND '.join(keys)} GROUP BY trace_id, id"
+        f") WHERE {' AND '.join(newest)}"
+        " ORDER BY root_start, id LIMIT %(limit)s"
+    )
+    deadline = ReadDeadline.start(
+        getattr(settings, "INTERACTIVE_READ_DEFAULT_WALL_MS", 30_000)
+    )
+    spans: dict[tuple[str, str], Any] = {}
+    try:
+        with reader_with_server_cap(deadline.remaining_ms()) as reader:
+            roots = reader._client.query(
+                sql,
+                parameters=params,
+                settings={"max_bytes_before_external_group_by": 512 * 1024 * 1024},
+            ).result_rows
+        if len(roots) > MATCH_MAX_ITEMS:
+            raise ValidationError(
+                f"More than {MATCH_MAX_ITEMS} traces match. Narrow the window or "
+                "the filters."
+            )
+        for start in range(0, len(roots), MATCH_READ_BATCH):
+            batch = roots[start : start + MATCH_READ_BATCH]
+            with reader_with_server_cap(deadline.remaining_ms()) as reader:
+                found = reader.list_by_ids(
+                    [str(root[0]) for root in batch],
+                    project_id=params["project"],
+                    org_id=params["org"],
+                    trace_ids=[str(root[1]) for root in batch],
+                    # Roots are in start order, so a batch spans few partitions.
+                    start_window=(_utc(batch[0][3]), _utc(batch[-1][3])),
+                    include_heavy=False,
+                    dedup_via_limit_by=True,
+                    columns=["id", "trace_id", "parent_span_id", "metadata", *sides],
+                )
+            require_full_content(found, consumer="dataset_trace_match", sides=sides)
+            for span in found:
+                spans[(str(span["trace_id"]), str(span["id"]))] = span
+    except Exception as exc:
+        if not is_read_budget_error(exc):
+            raise
         raise ValidationError(
-            f"More than {MATCH_MAX_ITEMS} traces match. Narrow the window or the filters."
-        )
+            "The traces took too long to read. Narrow the window or select fewer "
+            "traces and try again."
+        ) from exc
     items = []
-    for span_id, trace_id, text, metadata, session_id, started in rows:
+    for span_id, trace_id, session_id, started in roots:
+        span = spans.get((str(trace_id), str(span_id)))
+        if span is None or span["parent_span_id"]:
+            continue  # Deleted since its id was read, or no longer a root.
         try:
-            metadata = json.loads(metadata) if metadata else {}
+            metadata = json.loads(span["metadata"]) if span["metadata"] else {}
         except ValueError:
             metadata = {}
         items.append(
             {
                 "trace_id": str(trace_id),
                 "span_id": str(span_id),
-                "input": text,
+                "input": span.get("input"),
+                "output": span.get("output"),
                 "metadata": metadata if isinstance(metadata, dict) else {},
                 "session_id": session_id
                 if session_id not in (None, "", "NULL")
                 else None,
-                "start_time": started.isoformat()
-                if hasattr(started, "isoformat")
-                else str(started),
+                "start_time": started.isoformat(),
             }
         )
     conditions = filters.get("conditions") or []
@@ -826,7 +943,16 @@ def prepare_match_preview(request, dataset, project, data, source_record):
     wanted = data["match"].get("column")
     if wanted and wanted not in {c.name for c in columns}:
         raise ValidationError({"match": "The match column is not in the target."})
-    traces = trace_match_items(request, project, data["source"])
+    # Only the content the match rule or the mapping uses is read.
+    used = {rule["from"].get("field") for rule in data.get("mapping", [])}
+    if data["match"]["by"] == "input":
+        used.add("input")
+    traces = trace_match_items(
+        request,
+        project,
+        data["source"],
+        sides=tuple(side for side in ("input", "output") if side in used),
+    )
     items, summary = match_rows(dataset, columns, traces, data, project)
     job = DatasetImportJob.objects.create(
         dataset=dataset,
@@ -1262,6 +1388,8 @@ def prepare_preview(request, data, *, source_record=None):
     if "new" in data["target"]:
         return prepare_new_target_preview(request, data)
     dataset = dataset_for(request, data["target"]["dataset_id"])
+    # The worker checks this again; here the person is told at once.
+    require_saved_edit(request, dataset)
     source = data["source"]
     origin = authorize_source(request, dataset, source)
     if data.get("shape") == "match_rows":
@@ -1368,6 +1496,7 @@ def commit_preview(request, data, *, dispatch_now=True):
         return commit_new_target(request, data)
     with transaction.atomic():
         dataset = dataset_for(request, data["target"]["dataset_id"], lock=True)
+        require_saved_edit(request, dataset)
         authorize_source(request, dataset, data["source"])
         # The worker writes as the person who made the preview, so only that
         # person may commit it (as commit_new_target binds the caller too).
@@ -1395,6 +1524,10 @@ def commit_preview(request, data, *, dispatch_now=True):
         if job.state != "preview":
             if job.fingerprint != fingerprint:
                 raise ImportConflict()
+            if job.state == "failed":
+                # It runs again, so a reader must not see the old failure.
+                job.state, job.error = "queued", None
+                job.save(update_fields=["state", "error"])
         else:
             preview_data = {
                 k: v
@@ -1437,6 +1570,7 @@ def commit_preview(request, data, *, dispatch_now=True):
                 raise ValidationError(
                     "Grounded previews cannot be edited before import."
                 )
+            check_schema(dataset, items, columns, data)
             job.items, job.total = items, len(items)
             job.idempotency_key, job.fingerprint, job.state = (
                 data["idempotency_key"],
@@ -1447,6 +1581,43 @@ def commit_preview(request, data, *, dispatch_now=True):
     if dispatch_now:
         dispatch(job)
     return describe_job(job)
+
+
+def check_schema(dataset, items, columns, data):
+    """Refuse the rows or matched cells the dataset's schema rejects.
+
+    Generated rows are a model's output, which a schema does not judge.
+    """
+    if data["source"]["kind"] == "generate":
+        return
+    types = {column.name: column.data_type for column in columns}
+
+    def stored(name, value):
+        return None if value is None else encode_value(value, types[name])
+
+    if data.get("shape") != "match_rows":
+        check_added_rows(
+            dataset,
+            (
+                {name: stored(name, value) for name, value in item["cells"].items()}
+                for item in items
+            ),
+        )
+        return
+    orders = {
+        str(row_id): order
+        for row_id, order in Row.no_workspace_objects.filter(
+            dataset=dataset, id__in=[item["row_id"] for item in items]
+        ).values_list("id", "order")
+    }
+    check_edited_cells(
+        dataset,
+        (
+            (orders.get(item["row_id"], 0) + 1, name, stored(name, value))
+            for item in items
+            for name, value in item["cells"].items()
+        ),
+    )
 
 
 @transaction.atomic
@@ -1527,6 +1698,8 @@ def execute_import_job(job_id):
             columns = writable_columns(dataset)
             if plain(schema_snapshot(columns)) != job.snapshot:
                 raise ImportConflict()
+            # Rejecting may have been switched on since the person committed.
+            check_schema(dataset, job.items, columns, job.config)
             if job.config.get("shape") == "match_rows":
                 updated = write_matches(request, dataset, job.items, columns)
                 job.result = {
@@ -1552,13 +1725,15 @@ def execute_import_job(job_id):
             job.state, job.done, job.error = "done", job.total, None
             job.save(update_fields=["state", "done", "result", "error"])
             return job.result
-    except Exception:
+    except Exception as failure:
         DatasetImportJob.objects.filter(id=job_id).exclude(
             state__in=["done", "preview"]
         ).update(
             state="failed",
             done=0,
-            error="Import failed. Retry with the same request key.",
+            error=str(failure.detail[0])  # type: ignore[index]  # raised with a text
+            if isinstance(failure, SchemaMismatch)
+            else "Import failed. Retry with the same request key.",
         )
         raise
     finally:

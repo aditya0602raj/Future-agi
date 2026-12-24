@@ -22,6 +22,7 @@ import {
 import usePartialNodeUpdate from "../../hooks/usePartialNodeUpdate";
 import { useSaveDraftContext } from "../../saveDraftContext";
 import VariableAccessInfo from "../../../components/VariableAccessInfo";
+import { PORT_DIRECTION } from "../../../utils/constants";
 import {
   CREDENTIAL_REFERENCE_MESSAGE,
   literalCredentialHeaders,
@@ -143,20 +144,41 @@ export default function HttpRequestNodeForm({ nodeId }) {
 
     const config = buildHttpConfig({ ...data, headers });
 
-    const draftResult = await ensureDraft();
-    if (draftResult === false) return;
+    const nodeUpdate = { label: data.name, config };
+    const prevData = storeState.getNodeById(nodeId)?.data;
 
     clearValidationErrorNode(nodeId);
-    updateNodeData(nodeId, { label: data.name, config });
+    // Store the edit first: a new draft is built from the store and gives every
+    // node a new id, so an edit applied afterwards would be lost.
+    updateNodeData(nodeId, nodeUpdate);
+    // The next steps name this one ("{{Fetch.response}}"): a new name goes with it.
+    const output = prevData?.ports?.find(
+      (port) => port.direction === PORT_DIRECTION.OUTPUT,
+    )?.display_name;
+    const renameInNextSteps = (from, to) =>
+      useAgentPlaygroundStore
+        .getState()
+        .propagateVariableRename(nodeId, from, to, output, output);
+    renameInNextSteps(prevData?.label, data.name);
+    const goBack = () => {
+      if (!prevData) return;
+      updateNodeData(nodeId, prevData);
+      renameInNextSteps(data.name, prevData.label);
+    };
+
+    const draftResult = await ensureDraft({ skipDirtyCheck: true });
+    if (draftResult === false) {
+      goBack();
+      return;
+    }
 
     try {
-      await partialUpdate(nodeId, {
-        label: data.name,
-        config,
-      });
+      // A draft that was just created already contains the edit.
+      if (draftResult !== "created") await partialUpdate(nodeId, nodeUpdate);
       enqueueSnackbar("HTTP request node saved", { variant: "success" });
       clearSelectedNode();
     } catch (error) {
+      goBack();
       enqueueSnackbar(error?.message || "Failed to save node", {
         variant: "error",
       });

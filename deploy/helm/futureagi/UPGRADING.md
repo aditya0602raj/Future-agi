@@ -89,8 +89,19 @@ an install that sets `codeExecutor.enabled=true`, do one of these:
    non-privileged, with `Unconfined` seccomp and `unconfined` AppArmor.
 
 Nodes must also allow unprivileged user namespaces. See the
-[chart README](README.md#upgrading). Installs with `codeExecutor.enabled=false`,
-the default, are unaffected.
+[chart README](README.md#upgrading). Installs with `codeExecutor.enabled=false`
+and `codeExecutor.localFallback=false`, the defaults, are unaffected.
+
+**`codeExecutor.localFallback=true` with the sandbox off.** Releases up to
+v1.68 then ran code evals inside the worker pods. This release never does:
+custom code evals, the built-in ones (`is_json`, `equals`, `regex`,
+`bleu_score` and others) and Python-code dataset columns run only in the
+sandbox. The chart refuses these values before it changes anything. Set
+`codeExecutor.enabled=true` with one of the two options above, or set
+`codeExecutor.localFallback=false` to accept that these evals fail with
+`Code executor unavailable`. The sandbox needs `NET_ADMIN` at start and
+unprivileged user namespaces; a cluster that refuses either cannot run code
+evals on this release.
 
 ### Check network defaults
 
@@ -103,7 +114,7 @@ or a ClusterIP gateway directly, and that every Host your clients send is
 
 ### Upgrading from v1.66.x: `GATEWAY_POOL_MASTER_KEY`, URL rules, and telemetry default
 
-Review four release changes before upgrading an existing release:
+Review each of these release changes before upgrading an existing release:
 
 1. **Eighth application secret key (`GATEWAY_POOL_MASTER_KEY`).** The gateway now
    supports an encrypted Connected Accounts vault keyed by `GATEWAY_POOL_MASTER_KEY`
@@ -158,6 +169,114 @@ Review four release changes before upgrading an existing release:
      pods. If an old writer accidentally salt-wrapped an `enc::` row, new pods
      unwrap it transparently on read and `encrypt_provider_credentials --repair`
      (or normal backfill) normalizes it to a single `enc::` ciphertext.
+5. **Gateway webhook headers and signing secrets are stored encrypted.** New and
+   edited webhooks keep them only in the encrypted columns. The post-rollout step
+   encrypts webhooks saved earlier and reports counts under
+   `webhook_credentials`; it needs a persistent `INTEGRATION_ENCRYPTION_KEY` and
+   can be run again. v1.68.0 and earlier read and write only the plaintext
+   columns. During the rollout, a pod of such a release sends a webhook that a new
+   pod created or edited without its headers and signature, and a header or secret
+   change saved by an old pod on that webhook is not used. To avoid the first,
+   set `FI_MODEL_HUB_CREDENTIAL_WRITE_FERNET=false` for the rollout as in item 4:
+   while it is set, webhooks created or edited also keep a plaintext copy, until
+   the first change of their headers or secret after you remove it. Without it,
+   avoid editing webhooks until every old pod has exited, and after a rollback to
+   such a release enter the headers and secret of webhooks changed since the
+   upgrade again. The same setting covers the cache, A2A agent, audit sink and
+   alert channel credentials in gateway org configs. Without it, a connector or MCP
+   credential change encrypts them, and those releases send the encrypted text to
+   the gateway: after a rollback, enter the alert channel URLs and headers again.
+   With it they stay in clear, also after you remove it, until the organization's
+   next such change or `agentcc_encrypt_org_config_secrets --apply` (see below).
+
+### Service provider error rate alerts
+
+The **Service provider error rates** alert metric is now the share of providers
+that had at least one error, as the alert pages describe it. v1.68 and earlier
+measured the share that had none. What happens to a saved alert depends on the
+release it was created on:
+
+- **Before v1.68, with a static threshold:** the bootstrap job's migration
+  converts it, and it fires as before. The alert shows the opposite operator
+  and 1 minus the saved number: `less than 0.9` becomes `greater than 0.1`.
+- **Before v1.68, with a percentage-change or anomaly threshold, or a static
+  one that has no exact conversion:** it keeps its numbers, is still judged on
+  the share with no errors, and fires as before.
+- **On a v1.68 release, duplicates included:** it keeps its numbers and is now
+  judged on the share with errors. An alert tuned to the values that release
+  charted can fire all the time or never. Review the threshold of each of these
+  after the upgrade.
+
+The bootstrap job's log says how many alerts the last case covers, deleted ones
+included. It has no such line when there are none:
+
+```text
+[convert_provider_thresholds] service-provider error-rate monitors already current, now read on the share with errors: <count>
+```
+
+Until every old pod has exited, an old worker can judge a converted alert the
+wrong way, and a threshold saved through an old pod is saved in the old
+meaning. Do not change thresholds on this metric during the rollout.
+
+### Hugging Face dataset imports
+
+Dataset imports use only the Hugging Face key the organization has saved under
+**Settings › AI Providers**. `HUGGINGFACE_API_TOKEN` no longer has any effect. If
+your values or Secret set it, save a key in every organization that imports
+gated or private datasets before you upgrade.
+
+Do not start a Hugging Face import until every worker runs the new release. An
+import that a new backend pod queues can fail on a v1.68 or earlier worker and
+leave the dataset with empty rows. Repeat an import started during the rollout.
+
+### Experiments during the rollout
+
+Do not start, rerun or edit an experiment until every worker runs the new release. A
+v1.68 worker does not know recorded runs: the results appear in the table, but the
+run stays queued, and the experiment refuses every rerun and edit. Stop on the
+experiment's page does not free it. Send
+`POST /model-hub/experiments/v2/<experiment id>/stop/` with the body `{}` instead: the
+experiment then shows as stopped, keeps its finished results and can be run again.
+
+### Scores for an archived default queue, and evaluators in CI runs
+
+Deleting a default annotation queue archives it. In v1.68.0 the next score sent
+without a `queue_item_id` restored it, whoever sent it. Now only a score from a
+manager of that queue or an organization or workspace admin does. A score from anyone
+else is refused with `400`, and `/tracer/observation-span/add_annotations/` lists its
+label under `failed_labels`. If other members or their API keys send scores, restore the
+queue first under **Archived** on the annotation queues page.
+
+`POST /sdk/api/v1/evaluate-pipeline/` now finds only the evaluators of the project's
+workspace and the built-in ones. Evaluators stored without a workspace belong to the
+default workspace. v1.68.0 accepted any evaluator of the organization. A CI job that
+names an evaluator of another workspace gets `400`: create the evaluator in the
+project's workspace, or run the job on a project in the evaluator's workspace.
+
+### Scenarios created under a fixed name
+
+`POST /simulate/scenarios/create/` now answers `400` when the workspace already has a
+scenario with the same name, in upper or lower case. Deleted and failed scenarios do not
+count. v1.68.0 accepted any name. If a script creates its scenario under one fixed name
+on every run, give each run its own name or delete the earlier scenario first.
+
+### Adding people to a workspace by script
+
+`POST /accounts/workspaces/<workspace id>/members/` now answers `400` with
+`User does not have an active organization membership` when one of the people has not
+accepted their invitation yet or was removed from the organization. Nobody in that
+request is added. v1.68.0 had no such check. Leave these people out of the request, and
+add a waiting person after they accept.
+
+### Omega data of a deleted workspace (`omega.enabled=true`)
+
+With Omega enabled, deleting or deactivating a workspace now also asks Omega EE to
+erase what it holds for that workspace. v1.68.0 and earlier never asked. The request
+is sent 30 minutes after the workspace is switched off, and erased data cannot be
+restored. To keep the data, make the workspace active again in Django admin within
+those 30 minutes; the next section says how to keep Django admin on. Deleting an
+organization sends the request at once. Installs with `omega.enabled=false`, the
+default, are unaffected.
 
 ### Django admin defaults (`config.adminEnabled` and `config.adminRequire2fa`)
 
@@ -182,6 +301,15 @@ If staff accounts do not have authenticator apps configured yet, keep
 config.adminRequire2fa=false` if password-only admin sign-in is intended).
 
 ### Check the collector admin address
+
+fi-collector's `/metrics`, and the counters in its `/healthz`, on port 9464 now
+require `Authorization: Bearer <FI_COLLECTOR_ADMIN_TOKEN>`; without it
+`/metrics` answers `401`, and a Prometheus scrape job stops collecting. The
+chart generates the token in `<release>-secrets` during the upgrade. To choose
+it first, set `secrets.extra.FI_COLLECTOR_ADMIN_TOKEN`; with
+`secrets.existingSecret`, add the key to that Secret yourself. The scrape job
+can send the header before the upgrade: earlier releases ignore it. Probes,
+which read only the status code, are not affected.
 
 A saved `fiCollector.extraEnv.FI_ADMIN_ADDR: ":9500"` now moves the collector's
 Pod listener, readiness probe, Service target and optional GKE health check
@@ -349,6 +477,24 @@ with `FI_UPGRADE_RECONCILE_PHASE=post-rollout` (`SERVICE_TYPE=bootstrap`,
 encrypting any legacy plaintext monitor delivery credentials (`enc:v1:`) once
 all pods can read encrypted rows.
 
+Gateway org configs can also hold secrets in clear (cache backend, A2A agent,
+audit sink and alert channel credentials). No upgrade step encrypts them.
+`python manage.py agentcc_encrypt_org_config_secrets` counts them in every
+config version, and `--apply` encrypts them. Run `--apply` only after every pod
+runs a release that has this command and you no longer plan to roll back: an
+earlier release sends the encrypted values to the gateway as they are, which
+breaks those integrations until you move forward again or enter each secret
+again. The app runs this command and `integrations_reencrypt` below only with
+`SERVICE_TYPE=bootstrap STARTUP_DB_MUTATION_MODE=operator NO_STARTUP_DB_MUTATIONS=false`,
+as in the `kubectl exec` command at the end of this section.
+
+Encrypted org-config secrets, including those a config save encrypts, can be
+read only with the integration encryption keys. When you rotate those keys, keep
+the old key configured until `python manage.py integrations_reencrypt` reports
+0 remaining and 0 undecryptable and lists the `agentcc_org_config` columns among
+the columns it checked. Releases without `agentcc_encrypt_org_config_secrets`
+do not list or move them: with such a release, do not remove the old key.
+
 When upgrading from `v1.67.0` or earlier (`v1.68.0`+ reads `enc:v1:`), use
 `--wait`: `--wait` (and Argo CD / Flux health gating before `PostSync`) starts
 the Job after the updated pods are ready; old pods may still be finishing
@@ -401,6 +547,9 @@ NS=futureagi        # release namespace
 FULL=futureagi      # chart full name: Deployments $FULL-backend, $FULL-fi-collector, $FULL-worker*
 RELEASE=futureagi   # Helm release name
 
+# Going back to v1.68: first wait until no simulation, experiment or agent playground run is
+# running. v1.68 cannot continue one that this release has worked on; it would stay open for good.
+
 # 1. Record the writers' replicas, then scale them to 0.
 kubectl -n "$NS" get deployment -o name | grep -E "^deployment.apps/$FULL-(backend|fi-collector|worker)" > writers.txt
 while read -r d; do echo "$d $(kubectl -n "$NS" get "$d" -o jsonpath='{.spec.replicas}')"; done < writers.txt > writer-replicas.txt
@@ -437,6 +586,8 @@ until phase=$(kubectl -n "$NS" get pod "$FULL-seal-reverse" -o jsonpath='{.statu
 kubectl -n "$NS" logs "pod/$FULL-seal-reverse"
 kubectl -n "$NS" delete pod "$FULL-seal-reverse"
 
+# Before step 3, work through the points from "Generated keys" to "Private files" below.
+
 # 3. Roll back, then bring back any writer the rollback left at 0.
 helm -n "$NS" rollback "$RELEASE" <REVISION> --wait --timeout 20m
 while read -r d n; do
@@ -456,6 +607,24 @@ migration `0044_orgapikey_seal_secret_key`, run step 2 again with the command
 with the operator environment its post-migrate reconciliation runs only the
 expand step.
 
+**Generated keys.** If the chart generates your keys, `helm rollback` to v1.68
+puts back that release's copy of `<release>-secrets`, which has no
+`FI_API_SECRET_PEPPER` and no `FI_COLLECTOR_ADMIN_TOKEN`, and the next upgrade
+generates new ones. Save both from the Secret before step 3 and pass them to
+that upgrade as `secrets.apiSecretPepper` and
+`secrets.extra.FI_COLLECTOR_ADMIN_TOKEN`. With a new token, whatever scrapes the
+collector gets 401 until you change it there. With a new pepper, an upgrade
+after a rollback without step 2 answers the API keys with 401 until its
+`<release>-post-upgrade` Job has finished; step 2 removes the old hashes.
+
+```sh
+# Move this file into your secret manager.
+(umask 077
+ for key in FI_API_SECRET_PEPPER FI_COLLECTOR_ADMIN_TOKEN; do
+   echo "$key=$(kubectl -n "$NS" get secret "$FULL-secrets" -o jsonpath="{.data.$key}" | base64 -d)"
+ done > rollback-keys.txt)
+```
+
 **Model Hub credentials.** This release writes Model Hub provider and BYOK keys,
 dataset secrets and custom model credentials as `enc::` Fernet ciphertext and
 its `<release>-post-upgrade` Job converts older ones. Earlier releases (v1.68.0
@@ -465,6 +634,49 @@ and `{name: "FI_MODEL_HUB_CREDENTIAL_WRITE_FERNET", value: "false"}` added to
 its `env` list. It converts them back to the legacy encoding and prints one
 JSON line; continue only when `mode` is `reverse` and `skipped_undecryptable`
 is `0`. Running it again reports `reversed: 0`.
+
+**Voice calls.** Two Temporal workflows that hand out voice calls never finish
+by themselves, and v1.68 cannot continue one that this release has worked on:
+every voice simulation would then wait without an error. Going back to v1.68,
+let running voice simulations finish before step 1, and end both workflows
+after it. v1.68 starts new ones with its next call. An answer that a workflow is
+not found is fine. With bundled Temporal:
+
+```sh
+for id in call-dispatcher-singleton phone-number-dispatcher-singleton; do
+  kubectl -n "$NS" exec "statefulset/$FULL-temporal" -- temporal workflow terminate \
+    --address 127.0.0.1:7233 --namespace default --workflow-id "$id" --reason "rollback"
+done
+```
+
+With an external Temporal, run the same `temporal workflow terminate` commands
+against `temporal.external.address`. In both cases use the namespace in
+`temporal.namespace`.
+
+**Decision tree evaluators.** v1.68 does not know decision tree evaluators, or
+remote evaluators made through the API, and shows an error instead of its list
+of evaluators. Going back to v1.68, hide them after step 1. With bundled
+PostgreSQL (otherwise run the statement on your own server, in the application's
+database):
+
+```sh
+kubectl -n "$NS" exec -i "statefulset/$FULL-postgres" -- \
+  sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"' <<'SQL'
+UPDATE model_hub_evaltemplate SET visible_ui = false
+WHERE eval_type IN ('dag', 'remote') AND visible_ui AND NOT deleted
+RETURNING id;
+SQL
+```
+
+Keep the ids it prints. After the next upgrade, show these evaluators again with
+`UPDATE model_hub_evaltemplate SET visible_ui = true WHERE id IN ('<id>', ...);`.
+
+**Private files.** With bundled object storage, or with
+`objectStorage.privateBucket` set, v1.68 does not find the knowledge base files,
+agent source code, Falcon attachments and other private files saved since the
+upgrade: this release keeps them in the private bucket (`futureagi-private` with
+bundled storage), which v1.68 does not read. They are back after the next
+upgrade, so do not delete that bucket.
 
 ## Argo CD
 

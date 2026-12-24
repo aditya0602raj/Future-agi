@@ -328,13 +328,18 @@ def _gate_detail_top_values(
     top_values: list[dict[str, Any]],
     organization: Any,
     trace_execute: EvidenceExecute | None,
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], bool, int]:
     """Gate URL-bearing top values by their source traces' recording verdict.
 
     Only URL-bearing values with a keeping source trace are served. Values
     that are withheld or cannot be verified (no source trace, a failed or
-    timed-out lookup, a read-only lane) are dropped; the detail itself stays
-    complete so its counts, types, and non-URL values are still published.
+    timed-out lookup, a read-only lane) are dropped. Returns the gated values,
+    whether a lookup errored, and how many values were dropped without a
+    verdict. A detail with no errored lookup, one stopped
+    at a read or time limit included, stays complete so its counts, types, and
+    non-URL values are still published; an errored one is marked degraded by
+    the caller so the exact snapshot is not published and the refresh is
+    retried.
     """
     string_candidates: list[str] = []
     extra_candidates: list[str] = []
@@ -360,9 +365,11 @@ def _gate_detail_top_values(
                 extra_decoded[raw_json] = decoded
 
     if not any(url_flags):
-        return top_values
+        return top_values, False, 0
 
     memo: dict[Any, Any] = {}
+    errored = False
+    unchecked = 0
     # The detail runs only in the exact-aggregation worker; give the gate the
     # same wall as the detail statement instead of the 5 s foreground default.
     deadline = ReadDeadline.start(EXACT_ATTRIBUTE_DETAIL_QUERY_TIMEOUT_MS)
@@ -376,12 +383,15 @@ def _gate_detail_top_values(
             attribute_key=attribute_key,
             window_start=window_start,
             window_end=window_end,
+            slice_over_budget=True,
             organization=organization,
             deadline=deadline,
             trace_execute=trace_execute,
             memo=memo,
         )
         served_strings = string_verdicts.served
+        errored = errored or string_verdicts.errored
+        unchecked += len(string_verdicts.omitted)
 
     served_extra: frozenset[str] = frozenset()
     if extra_candidates:
@@ -396,6 +406,7 @@ def _gate_detail_top_values(
             attribute_key=attribute_key,
             window_start=window_start,
             window_end=window_end,
+            slice_over_budget=True,
             organization=organization,
             deadline=deadline,
             trace_execute=trace_execute,
@@ -403,6 +414,8 @@ def _gate_detail_top_values(
             value_to_attribute=extra_decoded,
         )
         served_extra = extra_verdicts.served
+        errored = errored or extra_verdicts.errored
+        unchecked += len(extra_verdicts.omitted)
 
     gated: list[dict[str, Any]] = []
     for row, entry, holds_url in zip(ranked_rows, top_values, url_flags, strict=True):
@@ -418,7 +431,7 @@ def _gate_detail_top_values(
             if isinstance(raw_json, str) and raw_json in served_extra:
                 gated.append(entry)
 
-    return gated
+    return gated, errored, unchecked
 
 
 def read_exact_attribute_detail(
@@ -527,7 +540,7 @@ def read_exact_attribute_detail(
         }
         for row in ranked_rows
     ]
-    top_values = _gate_detail_top_values(
+    top_values, url_lookup_errored, values_omitted = _gate_detail_top_values(
         project_id=str(project_id),
         attribute_key=key,
         window_start=start,
@@ -545,6 +558,14 @@ def read_exact_attribute_detail(
         "unique_values": unique_values,
         "top_values": top_values,
     }
+    if values_omitted:
+        payload["top_values_omitted"] = values_omitted
+    if url_lookup_errored:
+        # A failed or timed-out URL lookup left values unchecked: never publish
+        # this as a complete snapshot, so the refresh is retried.
+        payload["query_complete"] = False
+        payload["query_status"] = "degraded"
+        payload["query_error_code"] = "query_failed"
     if "number" in by_type:
         numeric = by_type["number"][0]
         stats = {

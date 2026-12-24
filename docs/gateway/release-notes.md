@@ -7,6 +7,22 @@ no test is not listed here as a feature.
 
 ## Unreleased
 
+### Request metadata: names up to 64 characters, values up to 8 KiB
+
+- A metadata name longer than 64 characters, or a value larger than 8 KiB,
+  answers 400 `invalid_metadata`, in the `x-agentcc-metadata` header and in
+  the body's `metadata` field. A value that is not a string counts by the
+  size of its JSON text. The limit of 64 names in all is as before.
+- The agent context object under `metadata.agent` or `metadata.omega` is not
+  held to the value limit.
+
+Proof: `internal/server`
+`TestEnforceCallerMetadataLimits_KeyLengthAndValueSize`.
+
+**Who notices:** a caller that sends a longer name, or a whole document as a
+metadata value. **What to do:** shorten the name, and send long content in the
+request itself.
+
 ### Org rate limits: embeddings counted, the user header everywhere, token limits admit by estimate
 
 These changes to the org config's `rate_limiting` (Org Config > Rate
@@ -27,7 +43,9 @@ Limiting) replace parts of C66:
   number is added (at most 1024 for a model the gateway does not know). A
   key's own `rate_limit_tpm` adds no output for such a request. When the
   request finishes, the estimate is replaced by the usage it reports, and a
-  request that failed with no answer counts none.
+  request that failed with no answer counts none. Counting tokens
+  (`/v1/messages/count_tokens`, Gemini `countTokens`) holds and counts no
+  tokens, as before.
 - A request whose estimate alone is larger than a token limit is refused at
   once with 429 `rate_limit_exceeded` (on Anthropic Messages and Gemini,
   that API's own error), metadata `retryable: false` and
@@ -66,7 +84,8 @@ persistent, valid key, credentials keep the legacy encoding and a warning names
 the missing setting. `FI_MODEL_HUB_CREDENTIAL_WRITE_FERNET=false` is now an
 opt-out for a rolling upgrade from a release that cannot read `enc::`; before
 rolling back to such a release, set it and run
-`python manage.py encrypt_provider_credentials --reverse`.
+`python manage.py encrypt_provider_credentials --reverse` as
+[an operator command](#before-you-upgrade-a-self-hosted-gateway).
 
 ### A budget block answers 429 insufficient_quota, not rate_limit_error
 
@@ -95,13 +114,16 @@ or times out blocks the request instead of letting it through. An
 organization that saved no `fail_open` of its own follows the gateway's
 setting, so its failed checks now block too. To keep the old behaviour, set
 `guardrails.fail_open: true` in the gateway config; an organization's own saved
-`fail_open`, true or false, still wins over the gateway's. A reload does not
-rebuild the guardrail engine: restart the gateway after changing
-`guardrails.fail_open`. The console shows Fail Open off for an organization
-that has not set it.
+`fail_open`, true or false, still wins over the gateway's. Fail open does not
+apply to a check that is misconfigured, for example one whose key the service
+refuses: with the action `block` it refuses the request with 503
+`guardrail_misconfigured`. A reload does not rebuild the guardrail engine:
+restart the gateway after changing `guardrails.fail_open`. The console shows
+Fail Open off for an organization that has not set it.
 
 Proof: `TestFailClosedByDefaultWhenAGuardrailCheckErrorsOrTimesOut`,
 `TestFailClosedDefaultNodeConfigDoesNotFailOpen`,
+`TestOrgGuardrailConfigErrorNeverFailsOpen`,
 `TestGuardrailsFailOpenDefaultsToFalse`,
 `TestGuardrailsFailOpenExplicitTrueIsKept`; frontend
 `GuardrailConfigTab.R7i.test.jsx`.
@@ -130,6 +152,35 @@ or credits are exhausted) or `provider_auth` (a provider 401 or 403). Codes,
 types and statuses are unchanged; a plain rate limit and the gateway's own
 refusals carry none. A stream that fails after it started carries the same
 metadata in its error event.
+
+### Gateway traces: new span names and statuses, a child span per provider call
+
+These changes apply where the gateway's config file turns tracing on (`otel`):
+
+- A request's span is named after its operation and model, for example
+  `chat gpt-4o`, instead of `chat_completion`. `gen_ai.operation.name` holds
+  the operation alone.
+- The span carries `http.response.status_code`. Its status is `UNSET`, no
+  longer `ERROR`, when the gateway answered with a 4xx, such as a guardrail
+  block or a rate limit. A 5xx is still `ERROR`.
+- Each call to a provider, retries and fallbacks included, adds a child span
+  that carries no tokens or cost.
+- A request refused for its key or IP address now gets a span too.
+
+Proof: `internal/plugins/otel` `TestServerSpan_SpanNamePerCallType`,
+`TestServerSpan_ServerSpanStatusFollowsSemconv`,
+`TestServerSpan_RetriedRequestChildPerAttempt`,
+`TestServerSpan_EarlyRefusalExportsSpan`,
+`TestServerSpan_GateRefusalExportsSpan`.
+
+**Who notices:** an operator whose saved views, evaluation tasks or alerts
+filter gateway spans on the name `chat_completion` or on the status `ERROR`.
+**What to do:** filter on `gen_ai.operation.name`, and find refused requests
+by `http.response.status_code`. With either, also filter on the span type, for
+example LLM for chat calls: the child spans have the type `internal` and carry
+both attributes, with the provider's status. A failed call to a provider sets
+`ERROR` on its child span, even if a retry or fallback then answered the
+request.
 
 ### MCP tool-span content capture
 
@@ -331,7 +382,7 @@ Regression sources:
 
 ### W4: your own MCP accounts
 
-The Integrations page's **Your accounts** panel lists only the signed-in
+The **Your accounts** panel in Connectors & MCP lists only the signed-in
 person's accounts. Connecting is an explicit action; Disconnect asks for
 confirmation. Readiness uses stored state, not vendor discovery: a missing
 organization app remains **unknown**, because CIMD or dynamic registration
@@ -370,14 +421,12 @@ EE-linked contract checking remain release gates.
 
 Shared bearer/API-key grants now carry a push-only `revision`. **Deploy the
 matching gateway and Django/backend-worker versions as one coordinated change,
-not independent rolling upgrades.** Complete the reviewed `prism` migration
-`0063_mcp_credential_grant_revision` (after `0062_mcp_cleanup_receipts`) before
-new Django writers run, after old shared-credential writers have drained.
-Do not overlap the backfill with old-version credential creation or rotation:
-those writers do not assign revisions. It numbers existing shared grants;
-zero is not a valid distributed grant revision. Verify no active shared-static
-row still has revision zero before refreshing configs. This does not enable
-MCP or managed tools.
+not independent rolling upgrades.** Complete the `prism` migration
+`0042_agentcc_mcp_credential` before new Django writers run. It creates the
+credential table with the revision column, so there is no backfill; zero is not
+a valid distributed grant revision. Verify no active shared-static row still has
+revision zero before refreshing configs. This does not enable MCP or managed
+tools.
 
 If the deploy cannot be atomic, upgrade **all gateway replicas first**, then
 immediately Django and its workers, and refresh all active org configs through
@@ -461,6 +510,11 @@ set them. H5 to H8 describe this release's code.
   is off on the hosted gateway (H2), so C38 changes nothing there.
 
 ### Before you upgrade a self-hosted gateway
+
+The platform refuses the `manage.py` commands in these notes in an ordinary
+backend process. Run each one as an operator command: a one-off process with
+`SERVICE_TYPE=bootstrap STARTUP_DB_MUTATION_MODE=operator NO_STARTUP_DB_MUTATIONS=false`
+in its environment.
 
 **U1. Admin tokens must be strong, or the gateway will not start.** The
 gateway exits at start-up when either token below is empty, shorter than 32
@@ -850,6 +904,9 @@ left to migrate, or exits 1 naming each organization, config version, and path
 (never a value). Run `python manage.py agentcc_mcp_migrate_secrets --apply`
 to move remaining inline MCP server secrets into the MCP credential vault (and
 `--remove-kept --apply` when cleaning up any unaccepted/revoked kept values).
+A gateway with Redis refuses a server whose key is still inline with
+`needs_reauth`, as v1.68 did. A server added with a key in the Servers tab's
+dialog keeps that key inline at first, so run `--apply` again after adding one.
 
 **U26. Give the platform the gateway's public URL.** Omega EE's
 scoped agent-key provisioning API hands out each virtual server's address as
@@ -1160,21 +1217,24 @@ platform's API does not offer it (C22).
 
 **C18. The guardrail policy header needs permission.** When the gateway has
 any guardrail rule in its config file, `X-Guardrail-Policy` from a key
-without `allow_policy_override` gets 403 before the provider is called, and
-an invalid value gets 400. Before, on a gateway whose rules were all on the
-output, the header could skip those rules. Every route a check on the
-request reads (C32) now reads the header, as `/v1/chat/completions` and
-`/v1/completions` do: `/v1/messages` and its `count_tokens`, `/v1beta`
-`generateContent`, `streamGenerateContent` and `countTokens`, and
-`/v1/responses`, streamed, not streamed or in the background, whether the
-request is passed through to the provider's own API or translated. A key
-with `allow_policy_override` gets `log-only`, `disabled` and `strict` there
-as on chat, and a key without it that sends the header gets 403 before the
-provider is called. Before, those routes ignored the header: a permitted
-override changed nothing, and a key without the permission was not
-refused. The routes in C35 read it too, the same way: `/v1/embeddings`,
-`/v1beta` `embedContent`, images, the audio routes, rerank, search, OCR,
-`/v1/videos`, the Assistants API and vector store search.
+without `allow_policy_override` gets 403 before the provider is called. A
+value that is not `log-only`, `disabled` or `strict` gets 400
+`invalid_policy`, also on a gateway with no such rule or with guardrails
+off. Before, on a gateway whose rules were all on the output, the header
+could skip those rules, and with no rule its value was not checked. Every
+route a check on the request reads (C32) now reads the header, as
+`/v1/chat/completions` and `/v1/completions` do: `/v1/messages` and its
+`count_tokens`, `/v1beta` `generateContent`, `streamGenerateContent` and
+`countTokens`, and `/v1/responses`, streamed, not streamed or in the
+background, whether the request is passed through to the provider's own API
+or translated. A key with `allow_policy_override` gets `log-only`,
+`disabled` and `strict` there as on chat, and a key without it that sends
+the header gets 403 before the provider is called. Before, those routes
+ignored the header: a permitted override changed nothing, and a key without
+the permission was not refused. The routes in C35 read it too, the same
+way: `/v1/embeddings`, `/v1beta` `embedContent`, images, the audio routes,
+rerank, search, OCR, `/v1/videos`, the Assistants API and vector store
+search.
 
 **C19. Deleting a key revokes it on the gateway.** Deleting a key in the
 console now revokes it on the gateway too; before, the delete only marked
@@ -1808,24 +1868,25 @@ logs. Rename a dimension of your own that uses one.
   `complexity_tier`, `edge_cache`, `edge_cache_control`, `edge_cache_etag`,
   `edge_cache_vary`, `endpoint_format`, `endpoint_type`,
   `failover_attempts`, `failover_original_provider`, `fallback_model`,
-  `fallback_provider`, `images_generated`, `input_characters`,
+  `fallback_provider`, `gateway_timeout_ms`, `if_none_match`,
+  `images_generated`, `input_characters`,
   `input_token_warning`, `input_tokens`, `model_alias`, `model_deprecated`,
   `model_map_matched`, `model_map_provider`, `model_max_output_tokens`,
   `no_perf_disclosure`, `original_model`, `original_provider`,
   `output_tokens`, `privacy_mode`, `privacy_redacted`, `prompt_tokens`,
-  `provider_lock_target`, `provider_locked`, `quality`, `race_winner`,
+  `provider_lock_target`, `provider_locked`, `quality`,
+  `queued_org_provider`, `race_winner`,
   `request_unavailable`, `response_content_type`, `response_size_bytes`,
   `routing_rule`, `routing_strategy`, `routing_strategy_applied`,
   `tools_filtered`, `tools_requested`, `translation_drops`,
   `vector_stores_operation`, `video_cost_usd`, `video_global_scopes`,
   `video_id` and `x-guardrail-policy`. C6 lists the names reserved before.
 - Still yours, although the gateway uses them too: `provider_lock` (the
-  metadata form of `x-agentcc-provider-lock`, checked like the header),
-  `if_none_match` and `edge_cache_opt_in` (edge-cache requests about your
-  own response), and `customer_id`, `license_id`, `instance_id`,
-  `thread_id`, `message_id` and `assistant_id`. The gateway sets those six
-  itself only under license authentication or on an Assistants route whose
-  URL names one, and there its value replaces yours.
+  metadata form of `x-agentcc-provider-lock`, checked like the header), and
+  `customer_id`, `instance_id`, `thread_id`, `message_id` and
+  `assistant_id`. The gateway sets those five itself only under license
+  authentication or on an Assistants route whose URL names one, and there
+  its value replaces yours.
 - `privacy_mode` in request metadata no longer changes how the request log
   or a trace export redacts the request. To keep less of a request in the
   log, send the `x-agentcc-log-content` header (N4).
@@ -2332,9 +2393,11 @@ organization's checks ignore it, C18). Where the gateway has such rules, the
 key must allow it (`allow_policy_override`; without it, 403). It takes a
 mode, not policy ids. When both are sent,
 `X-Guardrail-Policy` wins. Before, the alias was ignored, so a request that
-sent it got the organization's checks unchanged. Where the gateway has
-such rules, a request that sends policy ids in it is now refused (403, or
-400 `invalid_policy` where the key allows overrides).
+sent it got the organization's checks unchanged. A request that sends policy
+ids in it, or any other value that is not one of the three modes, is now
+refused on every gateway, with or without such rules: 400 `invalid_policy`,
+or 403 where the gateway has such rules and the key does not allow
+overrides.
 
 **C64. A provider's own client timeout answers 504.** When the HTTP
 client timeout of an OpenAI-compatible, Azure or Bedrock provider (its
@@ -2837,8 +2900,8 @@ with the id Stripe returns, so it is not affected.
 attempt, with its provider, model, outcome, price source and billing mode.
 The Request Logs drawer lists a request's attempts, and the column picker
 has an **Agent & billing** group. Attempts follow the content mode (N4). The
-records come from new database tables (U6). Run ids show as plain text,
-because the Runs page is not in this release (N7).
+records come from new database tables (U6). A run id opens the run on the
+Runs page (N7).
 
 **N2. `model: "auto"`.** On `/v1/chat/completions`, send
 `"model": "auto"` and the gateway chooses a model from the providers your
@@ -2870,7 +2933,7 @@ call included: 1 to 5), `x-agentcc-retry-delay-ms` (0 to 60,000) and
 request's retries. They can only tighten the org's own retry settings,
 never loosen them. A malformed value gets 400 `invalid_retry_header`.
 
-**N4. Content mode and retention (API only).**
+**N4. Content mode and retention (mostly API only).**
 
 - The content mode decides what the gateway's request log keeps: `full`
   (today's behaviour, and the default), `metadata` (no request or response
@@ -2889,11 +2952,25 @@ never loosen them. A malformed value gets 400 `invalid_retry_header`.
   collector and masks known credential formats. Other sensitive content may still
   be exported. It does not change what reaches the provider or what the response
   cache stores. It is not a zero-data-retention mode.
-- `privacy.retention.request_log_days` and `privacy.retention.attempt_days`
-  (1 to 36,500) set how long request logs, outcomes and attempts are kept. A
-  daily job (`agentcc-log-retention`) deletes older rows. With no value set,
-  rows are kept, as today. Managed-credit ledger entries are never deleted.
-- There is no console page for these settings yet.
+- `privacy.retention.request_log_days` (1 to 36,500) sets how long request logs
+  stay readable. A daily job (`agentcc-log-retention`) marks older logs deleted:
+  they leave the log pages, analytics and exports, and their database rows stay.
+  A saved Data Retention policy for gateway logs does the same, and the shorter
+  of the two wins. What an expired log cost still counts toward a budget.
+- v1.68 stored `request_log_days` and never applied it. A value from then has no
+  effect until it is changed. To use the same value, clear it and save, then set
+  it again.
+- With neither value set, this job expires nothing, on Future AGI Cloud and on a
+  self-hosted install. A window that comes with a billing plan counts for this
+  job only on Future AGI Cloud with `RETENTION_ENFORCE_PLAN_WINDOWS` on, and it
+  is off by default. On Future AGI Cloud a separate daily job marks logs past the
+  plan's window deleted in the same way. Managed-credit ledger entries are never
+  deleted.
+- `privacy.retention.attempt_days` is accepted, but attempts are not stored
+  separately yet, so it has no effect.
+- The console sets `request_log_days` in the gateway's security settings
+  (**Request log retention (days)**). There is no console page for the other
+  settings yet.
 
 **N5. Policy rollouts (API only).** The org config's `routing.rollout`
 sends a percentage of traffic to a candidate routing config, sticky by
@@ -2913,10 +2990,18 @@ prices them, and `adaptive` weighs each target by that model's own health.
   link to the catalog tab opens Auto routing. Where managed models are
   offered, the page adds the managed card and a **Catalog** tab, which opens
   first.
-- **Hidden pages.** Playground, Capabilities, Policies, Runs and Billing &
-  Credits are not in the navigation, and their URLs open the not-found page.
-  MCP tools and Integrations are in the navigation, under Providers, Tools &
-  Keys.
+- **Runs.** The page groups the requests that carried a run id (C7) by run,
+  over the last 24 hours, 7 days or 30 days, and a run opens with its
+  timeline, steps and models. Request Logs filter by run, agent, step, error
+  class, policy variant and error category, and Analytics groups errors by
+  category. All but a run and refused tool calls need a start time; the page
+  applies the last 30 days when none is chosen. Requests stored by an earlier
+  release show their agent as not recorded, belong to no run and match none
+  of these filters.
+- **Hidden pages.** Capabilities and Policies are not in the navigation,
+  because the API does not serve them. Their URLs open Models and Guardrails.
+  MCP tools and Integrations are one page in the navigation, Connectors & MCP,
+  under Providers, tools and keys.
 - **Guardrails.** The Overview's Stage column shows where the gateway runs
   each check: After LLM only for data leakage and hallucination checks, the
   two that read the answer (C25). It used to show the stage saved with the
@@ -2951,23 +3036,26 @@ prices them, and `adaptive` weighs each target by that model's own health.
   0.7). It also wrote defaults such as MCP Security's
   `max_calls_per_request: 10`. The Test tab no longer says the prompt caused
   every block.
-- **MCP tools.** Under Providers, Tools & Keys, the page has seven tabs:
-  Overview, Servers, Virtual servers (N15), Tool calls (N16), Credentials
-  (N14), Guardrails and Try a tool. Registry, Connect, Trust, Approvals,
-  Resources and Prompts are not shown, and a link to one opens the
-  Overview. A list the gateway could not return says it could not be
-  loaded from the gateway, never that it is empty.
+- **Connectors & MCP.** MCP is part of the page Connectors & MCP, which has
+  five sections: Connectors; MCP servers & bundles (Overview & Connect,
+  Servers, Virtual Servers (N15), Registry, Resources & Prompts); Try a tool;
+  Security & approvals (Guardrails, Approvals, Credentials (N14), MCP Clients,
+  Tool Trust); and Analytics & tool calls (Analytics, Call Log (N16)). A link
+  to one of the old MCP tabs opens the matching section. A list the gateway
+  could not return says it could not be loaded from the gateway, never that
+  it is empty.
 - **MCP turned off.** On a deployment that runs with MCP off
-  (`mcp.enabled: false`), the MCP tools page shows "MCP is turned off for
-  this deployment" instead of its tabs (C21). The Integrations page shows
-  the same state instead of its apps, with no Connect or Custom MCP server
-  action, since every app connects through the gateway's MCP; an add sent
-  to the API then answers 404 `gateway_mcp_disabled` and stores nothing.
-- **Integrations.** Under Providers, Tools & Keys, next to Providers, the
-  page lists the apps of the connector catalogue that the organization can
-  add, and adds one (N17).
-  Its Custom MCP server button opens the MCP tools page's Servers tab,
-  which adds any MCP server by its URL.
+  (`mcp.enabled: false`), the page says that connectors are not available in
+  this deployment, and on Future AGI Cloud that they are not yet available
+  there (C21). It shows no apps and no MCP sections, since every app connects
+  through the gateway's MCP; an add sent to the API then answers 404
+  `gateway_mcp_disabled` and stores nothing. MCP servers saved earlier stay
+  listed there under Saved servers, where an Owner or Admin can edit or remove
+  them. An Owner or Admin can still add an MCP server for Chat there, for the
+  current workspace only.
+- **Connectors.** This section lists the apps of the connector catalogue that
+  the organization can add, and adds one (N17). Custom MCP server, under More
+  connector actions, opens Servers, which adds any MCP server by its URL.
 - **Providers > Routing.** "Retry on Status Codes" and "Retry on Timeout"
   now save the retry settings (`routing.retry.on_status_codes`,
   `routing.retry.on_timeout`); before, the retry list saved the failover
@@ -3108,7 +3196,7 @@ unchanged.
 **N13. Each organization's own MCP servers.** With MCP on, the gateway
 keeps one set of upstream connections per organization, built from the
 servers in the organization's config (`mcp.servers`), which an Owner or
-Admin saves on the MCP tools page's Servers tab. `/mcp` serves a key the
+Admin saves in Connectors & MCP, under Servers. `/mcp` serves a key the
 servers of the key's own organization and no other's ([MCP on the gateway](mcp.md)):
 
 - A key lists and calls only its organization's tools, named
@@ -3134,7 +3222,7 @@ servers of the key's own organization and no other's ([MCP on the gateway](mcp.m
   change to the organization's access policy alone reconnects nothing.
 - An organization's servers are served while MCP is on for the
   organization (`mcp.enabled` in its config, which an Owner or Admin turns
-  on from the MCP tools page); a server saved with `enabled: false` is not
+  on in Connectors & MCP); a server saved with `enabled: false` is not
   connected.
 - An organization whose MCP config the gateway cannot evaluate has every
   call refused (`policy_unavailable`); none is let through.
@@ -3155,7 +3243,7 @@ as `****`.
   without a value, to any member. Only an Owner or Admin creates one
   (`POST`), revokes one (`DELETE /agentcc/mcp/credentials/{id}/`) or
   rotates one (`POST .../{id}/rotate/`), and a credential is never read
-  back. The MCP tools page's Credentials tab is this list.
+  back. Credentials, under Security & approvals, is this list.
 - Only an active credential is sent to the gateway: a revoked one is not
   sent again.
 - `POST /agentcc/mcp/probe/` (an Owner or Admin, 10 a minute per
@@ -3163,8 +3251,8 @@ as `****`.
   credential, sent only to the URL that server is configured with, and
   answers whether it connected, its MCP version, its tool count and the
   hash of its tool list.
-- A config write that carries an MCP secret is refused (F13), and so is a
-  save that moves a server with a stored credential to another origin
+- A save in the Servers tab's dialog that moves a server with a stored
+  credential to another origin, without the key entered again, is refused
   (C83).
 
 **N15. Virtual servers.** An organization's config can define virtual
@@ -3178,8 +3266,8 @@ the default) or the tool's own (`flat`), never two the same, at most 64
 characters, in a stable order. `access` names the keys, agents and users
 that may use it, and its rules narrow what each may list and call; a deny
 always wins. A virtual server that names no key, agent or user is open to
-every key of its organization. The MCP tools page's Virtual servers tab
-edits them.
+every key of its organization. They are edited in Connectors & MCP, under
+Virtual Servers.
 
 **N16. One record for every tool call.** Every `tools/call` through
 `/mcp` or a virtual server is recorded once, whatever its outcome:
@@ -3192,36 +3280,65 @@ result only under content mode `full`, and never a key, a bearer or the
 session id. Every result a call returns carries
 `_meta["io.futureagi/tool_call"]` with that record's `tool_call_id`.
 
-- `GET /agentcc/mcp/tool-calls/` lists the organization's calls, newest
-  first, 50 to a page (`limit` up to 100), filtered by `run_id`,
-  `agent_id`, `api_key_id`, `server_id`, `tool` or `outcome` (each a comma
-  list), `billing_mode`, and `from` and `to` (ISO 8601).
-  `GET /agentcc/mcp/tool-calls/{id}/` is one call. The MCP tools page's
-  Tool calls tab shows them.
+- `GET /agentcc/mcp/tool-calls/` lists calls, newest first, 50 to a page
+  (`limit` up to 100), filtered by `run_id`, `agent_id`, `api_key_id`,
+  `server_id`, `tool` or `outcome` (each a comma list), `billing_mode`,
+  and `from` and `to` (ISO 8601). An organization Owner or Admin reads the
+  whole organization's calls; anyone else, and a workspace-bound API key,
+  reads only the calls made as that user. The same rule covers one call
+  (`GET /agentcc/mcp/tool-calls/{id}/`, 404 for a colleague's), the export,
+  and the arguments and result shown on an approval
+  (`GET /agentcc/mcp/approvals/`). Call Log, under Analytics & tool calls,
+  shows them.
 
 **N17. Apps from the connector catalogue.** The gateway ships a catalogue
-of apps (`agentcc-gateway/catalog/connectors`), and the Integrations page
+of apps (`agentcc-gateway/catalog/connectors`), and Connectors & MCP
 (`GET /agentcc/connectors/catalog/`) lists the ones an organization can
-add: apps whose vendor runs a remote MCP server that the organization
-connects to with its own key. An Owner or Admin adds one with that key,
-which the MCP credential vault stores and never shows again (N14):
+add: apps whose vendor runs a remote MCP server. The organization connects
+to it with its own key, without a key, or with a sign-in where the
+deployment allows it. An Owner or Admin adds an app; the MCP credential vault
+stores its key and never shows it again (N14):
 
 - The app becomes a server of the organization's (with its `catalog_ref`,
   C83) and gets a virtual server of its own at `/mcp/v/<vs_id>` (N15).
+- Where the organization lets its keys use `/mcp` (`mcp.access.default:
+  allow`), that address serves its apps next to the servers added by hand,
+  each app with the approvals of its own virtual server. Removing an app
+  leaves the other servers there. An organization that denies it, or never
+  chose and already has servers added by hand, keeps `/mcp` as it is. The
+  first app of an organization that never chose and has no server yet sets
+  it to `allow`, so a server added by hand later is open there to every key
+  too. To close it, set Default access to Deny under Gateway > Settings >
+  Deny rules. If you chose the servers of the organization's default virtual
+  server (All MCP servers) yourself, `/mcp` goes on serving those under Deny
+  too: delete that virtual server to close it.
+- An app is served at `/mcp` only while its own virtual server lists it and
+  limits neither who may use it nor how much. If you delete that virtual
+  server, the app's tools leave `/mcp` too.
 - Its tools come from the vendor's live tool list, read with the
   organization's own key through the connection probe. A tool the vendor
   marks read-only (`readOnlyHint: true`) is allowed on the app's virtual
-  server, and every other tool is denied there. The first list is the
-  app's baseline, returned as `baseline` (`tool_count`, `tools_hash`).
+  server, and every other tool runs there after an approval. The first list
+  is the app's baseline, returned as `baseline` (`tool_count`, `tools_hash`).
 - An add that cannot be made writes nothing: 400
   `connector_credential_rejected` (the vendor refused the key), 409
-  `connector_no_tool_allowed` (the vendor marks no listed tool read-only),
-  409 `connector_tool_listing_not_applied` (the app takes its key some other
-  way than in one header), and 502 `connector_tool_listing_failed`,
+  `connector_no_tool_allowed` (no listed tool may run, even after an
+  approval), 409 `connector_tool_listing_not_applied` (the app takes its key
+  some other way than in a header or a query parameter), and 502
+  `connector_tool_listing_failed`,
   `connector_tool_listing_not_supported` or `gateway_unreachable` when the
   list cannot be read.
-- Any other MCP server is added by its URL on the MCP tools page's Servers
-  tab.
+- Any other MCP server is added by its URL in Connectors & MCP, under
+  Servers.
+- The tools of a server added from this release on, app or not, are accepted
+  as first listed: an app's with the add, another server's within about a
+  minute. A tool that the server adds or changes later is held back until an
+  Owner or Admin accepts it in Connectors & MCP, under Tool revisions. No
+  message is sent, so look there when a tool is missing. Set
+  `mcp.pinning.mode` to `off` in the organization's config to serve every
+  tool at once. A server added earlier keeps serving all its tools until an
+  Owner or Admin opens Tool revisions, and a server moved to another URL
+  starts without accepted tools again.
 
 **Scoped agent keys. Omega EE agents call the gateway with scoped agent keys.** The
 contract is `omega-ee-attach/v1`
@@ -3593,27 +3710,21 @@ for a secret field is a secret too: `secretAccessKey`, `connectionString`,
 `managed_tools`. Provider keys and guardrail-check credentials were already
 encrypted and were not affected. Rotate and re-save any infrastructure secrets
 stored in clear before this release (U13), and run
-`python manage.py agentcc_mcp_migrate_secrets` to move inline MCP secrets into
-the vault (U25).
+`python manage.py agentcc_mcp_migrate_secrets --apply` to move inline MCP
+secrets into the vault (U25).
 
-**F13. An MCP server secret is never written into an org config.** A config
-write (`POST /agentcc/org-configs/`, update-config, the MCP tools page's
-server actions, or activating a version) that would put an MCP server
-credential into the config as a value (`auth.token`, `auth.key`,
-`credential.secret` or a managed-tool secret), a mask included, is refused
-400 `secret_in_config`, naming the path, and nothing is saved. A write that
-changes a credential reference the vault owns is refused 400
-`mcp_credential_vault_owned`. The Servers tab's dialog
-(`update-mcp-server`) and `/agentcc/mcp/credentials/` store the credential
-in the vault (N14); a config with no MCP secret saves. A read-back mask
-(`__encrypted__`, alone or with its fingerprint) sent there as a secret is
-refused 400 too; to keep a stored credential, send no `auth`. Each stored
-credential is bound to the origin of the URL its secret was entered with:
-the push and the probe send it only to its server at that origin, and
-activating a config version that puts its server anywhere else, or that
-names a credential bound to none, is refused 400
-`mcp_credential_origin_changed` with nothing pushed; enter the credential
-again with its server.
+**F13. An MCP server's key can be kept out of the org config.**
+`/agentcc/mcp/credentials/` stores an MCP server's credential in the vault
+(N14), and so does the Servers tab's dialog (`update-mcp-server`) for a
+server that already has one there. A key (`auth.token` or `auth.key`)
+entered for any other server in the dialog, or sent to
+`POST /agentcc/org-configs/` or update-config, is still saved in the config
+until `python manage.py agentcc_mcp_migrate_secrets --apply` moves it into
+the vault (U25). A key read back as a mask keeps the stored one while the
+server's URL stays the same. Each credential in the vault is bound to the
+origin of the URL its secret was entered with: the push and the probe send
+it only to its server at that origin. After activating a config version that
+puts its server anywhere else, enter the credential again with its server.
 
 **F14. Removing an organization's last guardrail policy switches its checks
 off.** Deactivating or deleting the last guardrail policy that held a check
@@ -3810,10 +3921,13 @@ above 0 and up to 100; a stored value outside that range is not sent.
 
 **F30. The Organization or Hard Limit budget saved last is enforced.**
 With both set, the Organization budget always won, so a later Hard Limit
-save was ignored. Each save now carries the time it was made (`saved_at`),
-the one saved last is enforced whole, and the Budgets page marks the other
-"Not in force". Budgets saved before this release enforce what they did
-before.
+save was ignored. Set Budget now marks the budget it saves beside another
+one (`in_force` in the stored entry), that one is enforced whole, and the
+Budgets page shows the other as "Not in force". For budgets saved before
+this release, Organization stays in force until one of the two is saved
+again, and the page says so: a Hard Limit saved after an Organization budget
+reads "Not in force" until then. The throttle rate and alert threshold
+stored with the budget in force apply at once, without a new save.
 
 **F31. Budget bars show real spend.** The bars read a `spent` value that
 nothing writes, so they always showed $0.00. Each organization-level bar
@@ -4033,6 +4147,22 @@ config for the gateway's sync, it still serves every other organization's
 and names that one in `unbuilt_org_ids`; the gateway keeps the config it
 already holds for each organization named there. An organization that is
 neither served nor named is dropped, as before.
+
+**F52. Rotate and Expiry of a gateway key work.** Rotate in the key menu made
+another active key, left the old one working and showed an error. It now gives
+the same key a new secret, shown once, and ends the old secret with no grace
+period: at once on the gateway replica that gets the change, and within a
+minute on the others. The key keeps its ID, owner, tags, limits, expiry and
+spend. "Rotate secret" still lets you choose a grace period. An API client can
+do the same with `rotates_key_id` and `revoke_rotated_key: true` on
+`POST /agentcc/api-keys/`. A key's Expiry was dropped when the key was created
+and refused when it was edited. It is now saved and enforced; a changed or
+removed expiry applies within a minute. A key that has already expired cannot
+be used again. The expiry of an Omega EE agent key or deployment grant can
+only be moved earlier. Keys that Rotate added in an earlier release stay
+active and are listed under the same name. Your apps still use the oldest of
+them, because the secret of a newer one was never shown: revoke only the newer
+ones that were never used.
 
 ### Present but switched off
 
@@ -4359,7 +4489,7 @@ their components in `frontend/src/sections/gateway/`.
 | U3                             | The client-IP tests in `internal/middleware/clientip_test.go`, including the start-up warnings                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | U4                             | `config.validateShippedShellRefusals`; the start-up refusal rows of `W2b_live_rows.sh`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | U5                             | `config.validateShippedShellRefusals`, `missingFutureAGIField`; `sc/03` (V1)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| U6                             | `python manage.py makemigrations --check`; `futureagi/agentcc/migrations/0044_merge_r12_prism.py`; `futureagi/ee/usage/migrations/0030_managed_credit_ledger.py` and `futureagi/ee/usage/tests/test_ledger_migrations.py` |
+| U6                             | `python manage.py makemigrations --check --dry-run`; `futureagi/agentcc/migrations/0044_merge_r12_prism.py`; `futureagi/ee/usage/migrations/0030_managed_credit_ledger.py` and `futureagi/ee/usage/tests/test_ledger_migrations.py` |
 | U7                             | `TestChatCompletion_ResponseCacheNeverCrossesOrgs`, `TestBuildCacheKey_*`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | U8                             | `TestOutcomeLastAndPrevExpireAfterAnHour`, `TestOutcomeRemembersOnlyAgentTaggedOrManagedTraffic`, `TestOutcomeSignalKeysCarryTheRedisPrefix`; `sc/28` (G18)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | U9                             | `TestLoad_DefaultAboveTheCeilingFails`, `TestValidate` (max request timeout below the server default), `TestLoad_MaxRequestTimeoutDefaultsToWriteTimeout`, `TestLoad_MaxRequestTimeoutAboveTheWriteTimeoutIsKept`, `TestWriteDeadline_ADelayedResponseStillReachesTheClient`, `TestWriteDeadline_ATimeoutReachesTheClientAsJSON`, `TestWriteDeadlineThroughTheServerChain`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
@@ -4438,7 +4568,7 @@ their components in `frontend/src/sections/gateway/`.
 | C58                            | `TestR7RouteHint`, `TestR7RequireCapability`, `TestR7RequireCapabilityChooseAuto`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | C61 | frontend `EmailAlertDialog.R7Alerts.test.jsx` (`EmailAlertsCard (R7 alerts)`, `refuses a threshold outside its range before saving`) |
 | C62                            | middleware `TestR7AgentccConfigHeaderExpandsIntoTheDocumentedHeaders`, `TestR7AgentccConfigHeaderExplicitHeaderWins`, `TestR7AgentccConfigHeaderRefusesWhatItCannotApply`, `TestR7AgentccConfigHeaderAcceptsUpTo16KiB`, `TestR7AgentccConfigHeaderReadsTheSDKNestedSections`, `TestR7AgentccConfigHeaderNestedExplicitHeaderWins`, `TestR7AgentccConfigHeaderNestedRefusals`, `TestR7AgentccConfigIgnoredIsExposedToBrowsers`, `TestR7ExactWholeNumber`; server `TestR7AgentccConfigHeaderEndToEnd`, `TestR7AgentccConfigHeaderSDKNestedEndToEnd`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| C63                            | middleware `TestR7GuardrailPolicyAliasIsReadAsXGuardrailPolicy`; server `TestR7GuardrailPolicyAliasEndToEnd`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| C63                            | middleware `TestR7GuardrailPolicyAliasIsReadAsXGuardrailPolicy`; server `TestR7GuardrailPolicyAliasEndToEnd`, `TestInvalidGuardrailPolicyRejectedWithoutActiveGuardrails`; guardrails `TestGuardrailPlugin_InvalidPolicyRejectedWithZeroStaticRules`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | C64                            | openai, azure and bedrock `TestR7RetryOnTimeout*ClientTimeoutIsAGatewayTimeout`; routing `TestR7CircuitBreakerCountsProviderTimeoutsWhateverTheList`; server `TestR7RetryOnTimeout`; openai (`timeout_test.go`) `TestChatCompletion_ProviderCeilingIsAGatewayTimeout`, `TestStreamChatCompletion_ProviderCeilingIsAGatewayTimeout`, `TestChatCompletion_StalledBodyIsAGatewayTimeout`, `TestStreamChatCompletion_StalledFirstChunkIsAGatewayTimeout`, `TestChatCompletion_UnreachableProviderStaysAnUpstreamError`, `TestChatCompletion_RequestDeadlineIsStillAGatewayTimeout`; `internal/providers/common` `TestTimedOut`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | C65                            | middleware `TestR7ClientRequestIDDedicatedHeaderWinsOverAProperty`; server `TestR7ClientRequestIDEndToEnd`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | C66                            | Go `internal/plugins/ratelimit`, through each route's handler (`r7_limits_routes_test.go`): `TestR7RoutesOrgRPMCounted` and `TestR7RoutesOrgTPMCounted` (chat completions, completions, Responses, Anthropic Messages, Gemini generateContent: the org's second request is refused, with each API's error), `TestR7RoutesAnthropicCountTokensCounted`, `TestR7RoutesNotCounted` (embeddings, images, audio speech, OCR, Assistants consume none of `global_rpm`, `per_key_rpm`, `per_user_rpm` and are served with the org over its limits), `TestR7RoutesPerUserRPM` (the body's user on completions and Responses; no user on Messages and Gemini), `TestR7RoutesCacheHitNotCountedOrRefused`; `TestR7OrgWideRPMSharedAcrossKeys`, `TestR7OrgWideRPMRefusedRequestConsumesNothing`, `TestR7OrgWideRPMHeaders`, `TestR7OrgWideRPMThroughGateway`, `TestR7OrgWideRPMAcrossReplicas` (two plugins on one Redis), `TestR7OrgTPMSettlesOnUsage`, `TestR7OrgTPMReservesThenRefundsAFailedCall`, `TestR7OrgTPMStreamWithoutUsageKeepsEstimate`, `TestR7OrgTPMHeaders`, `TestR7OrgTPMThroughGateway`, `TestR7OrgTPMThroughGatewayStream`, `TestR7OrgTPMAcrossReplicas`, `TestR7OrgTPMAcrossReplicasPassThroughUsage`, `TestR7PerKeyTPM`, `TestR7PerModelRPM`, `TestR7PerUserRPM`, `TestR7PerUserRPMThroughGateway`, `TestR7PerUserRPMKeyOwnerIsNotAUser`, `TestR7PerUserRPMLongUserIDs`, `TestR7PerUserRPMAcrossReplicasHashesLongIDs`, `TestR7OrgLimitNotCallerSettable`, `TestR7OrgLimitNotCallerSettableThroughGateway`, `TestR7OrgWideRPMOffWithTheNodeSwitch`, `TestR7OrgWideRPMNoLimitsNoRoundTripOrAlloc`; plugin level only, no route sends it today: `TestR7OrgTPMEmbeddings` (an embeddings request's estimate, for when the embeddings route applies the org's limits); `internal/redisstate`: `TestR7OrgWideRPMRedisRefusalCountsNothing`, `TestR7OrgTPMRedisSettleClampsAtZero`; the speech relays (`r7_limits_speech_test.go`): `TestR7SpeechRelaySessionsCountAgainstTheOrgsRPM`, `TestR7SpeechRelaySessionsCountAgainstPerKeyAndPerModelRPM`, `TestR7SpeechRelaySessionsAddNoTokens`, `TestR7SpeechRelaySessionsThatNameNoModelAreNotCountedPerModel`, `TestR7SpeechRelaySessionsAreRefusedWhileATokenLimitIsSpent`; console `settings/RateLimitingConfigTab.R7Limits.test.jsx`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |

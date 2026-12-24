@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import uuid
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from clickhouse_driver.errors import ServerException
 from django.urls import resolve
 from rest_framework.test import APIRequestFactory, force_authenticate
 
@@ -24,7 +27,7 @@ from model_hub.models.annotation_queues import (
     PairwiseAnnotation,
     QueueItem,
 )
-from model_hub.models.choices import AnnotatorRole, DataTypeChoices
+from model_hub.models.choices import AnnotatorRole, DataTypeChoices, SourceChoices
 from model_hub.models.develop_dataset import Cell, Column, Dataset, Row
 from model_hub.serializers.annotation_queues import (
     AddPairsSerializer,
@@ -33,13 +36,18 @@ from model_hub.serializers.annotation_queues import (
     SubmitPairwiseSerializer,
 )
 from model_hub.services import automation_actions, automation_destinations
+from model_hub.services.bulk_selection import ResolveResult
 from model_hub.utils.annotation_queue_helpers import (
+    _CH_TRACE_ID_BATCH,
+    AUTOMATION_RULE_FILTER_ERROR_MESSAGE,
     _automation_receipted_ids,
     _record_automation_receipts,
     resolve_source_preview,
 )
 from tfc.constants.roles import OrganizationRoles
 from tracer.models.project import Project
+from tracer.models.trace import Trace
+from tracer.services import trace_tags
 
 
 def _api_call(method, path, *, user, org, ws, data=None):
@@ -378,8 +386,6 @@ class TestAutomationDestinationsActionsAndPairwiseE2E:
     def test_project_automation_rule_entitlement_denied_blocks_create_enable_and_evaluate(
         self,
     ):
-        from types import SimpleNamespace
-
         from model_hub.utils.annotation_queue_helpers import (
             AUTOMATION_RULE_ENTITLEMENT_ERROR,
             _evaluate_rule_inner,
@@ -462,3 +468,367 @@ class TestAutomationDestinationsActionsAndPairwiseE2E:
             side_effect=ImportError("no ee"),
         ):
             assert automation_rule_entitlement_check(rule) is None
+
+    def test_project_rule_already_on_can_be_edited_over_the_plan_limit(self):
+        org, ws, user, project = _setup_tenant()
+        rule = AutomationRule.no_workspace_objects.create(
+            organization=org,
+            project=project,
+            name="Enabled rule",
+            destination="add_tags",
+            source_type="trace",
+            action_config={"tags": ["needs-review"]},
+            conditions={"filter": []},
+            enabled=True,
+            created_by=user,
+        )
+
+        with patch(
+            "ee.usage.services.entitlements.Entitlements.can_create",
+            return_value=SimpleNamespace(allowed=False, reason="Plan limit reached"),
+        ):
+            resp = _api_call(
+                "patch",
+                f"/model-hub/projects/{project.pk}/automation-rules/{rule.pk}/",
+                user=user,
+                org=org,
+                ws=ws,
+                data={"name": "Renamed rule", "enabled": True},
+            )
+
+        assert resp.status_code == 200, resp.data
+        rule.refresh_from_db()
+        assert rule.name == "Renamed rule"
+
+
+class _BatchReader:
+    """``get_reader()`` stand-in recording how many ids each statement binds."""
+
+    def __init__(self, error=None):
+        self.batches = []
+        self.error = error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def roots_by_trace_ids(self, trace_ids, **_scope):
+        self.batches.append(len(trace_ids))
+        if self.error:
+            raise self.error
+        return [
+            SimpleNamespace(id=f"root-{trace_id}", trace_id=trace_id, name="root")
+            for trace_id in trace_ids
+        ]
+
+    def list_by_ids(self, span_ids, **_scope):
+        self.batches.append(len(span_ids))
+        return [
+            SimpleNamespace(id=span_id, trace_id=f"trace-of-{span_id}", name="span")
+            for span_id in span_ids
+        ]
+
+
+# Two full batches and one id: more than one statement may bind.
+_MANY_IDS = [f"id-{index}" for index in range(2 * _CH_TRACE_ID_BATCH + 1)]
+_MANY_BATCHES = [_CH_TRACE_ID_BATCH, _CH_TRACE_ID_BATCH, 1]
+
+
+@pytest.mark.parametrize("source_type", ["trace", "observation_span"])
+def test_webhook_summaries_are_read_in_batches(monkeypatch, source_type):
+    reader = _BatchReader()
+    monkeypatch.setattr("tracer.services.clickhouse.v2.get_reader", lambda: reader)
+
+    summaries = automation_actions.load_source_summaries(
+        SimpleNamespace(source_type=source_type),
+        SimpleNamespace(pk=uuid.uuid4(), organization_id=uuid.uuid4()),
+        _MANY_IDS,
+        include_io=False,
+    )
+
+    assert reader.batches == _MANY_BATCHES
+    assert list(summaries) == _MANY_IDS
+
+
+@pytest.mark.django_db
+class TestDatasetRuleTraceRoots:
+    def _run(self, reader, left_out=0):
+        """Run a trace rule that selected ``_MANY_IDS``; returns the result and
+        the spies of the row write and the receipts."""
+        org, ws, user, project = _setup_tenant()
+        dataset = Dataset.no_workspace_objects.create(
+            name=f"DS-{uuid.uuid4().hex[:8]}",
+            organization=org,
+            workspace=ws,
+            model_type="GenerativeLLM",
+        )
+        rule = SimpleNamespace(
+            pk=uuid.uuid4(),
+            enabled=True,
+            sampling_rate=100,
+            source_type="trace",
+            organization_id=org.pk,
+            column_span_mapping=[],
+        )
+        selection = ResolveResult(
+            ids=list(_MANY_IDS), total_matching=len(_MANY_IDS), truncated=False
+        )
+        with (
+            patch.object(
+                automation_destinations,
+                "resolve_destination_scope",
+                return_value=(project, dataset, ws),
+            ),
+            patch.object(
+                automation_destinations, "select_unreceipted", return_value=selection
+            ),
+            patch.object(
+                automation_destinations,
+                "write_dataset_spans",
+                return_value={"left_out": left_out},
+            ) as write,
+            patch.object(automation_destinations, "record_receipts") as receipts,
+            patch("model_hub.utils.annotation_queue_helpers._update_rule_stats"),
+            patch("tracer.services.clickhouse.v2.get_reader", return_value=reader),
+        ):
+            result = automation_destinations.evaluate_dataset_rule(rule, user)
+        return result, write, receipts
+
+    def test_rows_the_dataset_schema_refuses_are_not_counted_as_added(self):
+        result, _, receipts = self._run(_BatchReader(), left_out=2)
+
+        assert result["added"] == len(_MANY_IDS) - 2
+        # They are settled: the next run does not offer them again.
+        assert receipts.call_args.args[1] == _MANY_IDS
+
+    def test_roots_are_read_in_batches_and_all_written(self):
+        reader = _BatchReader()
+
+        result, write, receipts = self._run(reader)
+
+        assert reader.batches == _MANY_BATCHES
+        assert result["added"] == len(_MANY_IDS)
+        assert write.call_args.args[0] == [f"root-{item}" for item in _MANY_IDS]
+        assert receipts.call_args.args[1] == _MANY_IDS
+
+    def test_an_unavailable_store_is_a_rule_error_and_writes_nothing(self):
+        reader = _BatchReader(error=ServerException("memory limit", code=241))
+
+        result, write, receipts = self._run(reader)
+
+        assert result["error"] == AUTOMATION_RULE_FILTER_ERROR_MESSAGE
+        assert result["added"] == 0
+        write.assert_not_called()
+        receipts.assert_not_called()
+
+    def test_a_programming_error_is_raised(self):
+        with pytest.raises(KeyError):
+            self._run(_BatchReader(error=KeyError("bug")))
+
+
+class _InputReader(_BatchReader):
+    """``get_reader()`` stand-in for spans whose input is ``value``."""
+
+    def __init__(self, value):
+        super().__init__()
+        self.value = value
+
+    def list_by_ids(self, span_ids, **_scope):
+        return [{"id": sid, "trace_id": f"trace-of-{sid}"} for sid in span_ids]
+
+    def export_fields_by_ids(self, span_ids, _fields, **_scope):
+        return {sid: {"id": sid, "input": self.value} for sid in span_ids}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("enforce", "value", "declared", "cell"),
+    [
+        # Text in a JSON column has to parse in a dataset that rejects.
+        ("reject", "Hello", {"type": "string"}, '"Hello"'),
+        ("reject", '{"text": "Hello"}', {"type": "object"}, '{"text": "Hello"}'),
+        ("reject", "Hello", {"type": "object"}, None),
+        ("off", "Hello", {"type": "string"}, "Hello"),
+    ],
+)
+def test_a_rule_writes_the_cells_an_import_by_hand_writes(
+    enforce, value, declared, cell
+):
+    org, ws, _, project = _setup_tenant()
+    dataset = Dataset.no_workspace_objects.create(
+        name=f"DS-{uuid.uuid4().hex[:8]}",
+        organization=org,
+        workspace=ws,
+        model_type="GenerativeLLM",
+        dataset_config={
+            "schema": {
+                "declared": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "properties": {"input": declared},
+                    "required": [],
+                },
+                "enforce": enforce,
+            }
+        },
+    )
+    column = Column.no_workspace_objects.create(
+        dataset=dataset,
+        name="input",
+        data_type=DataTypeChoices.JSON.value,
+        source=SourceChoices.OTHERS.value,
+    )
+
+    with patch(
+        "tracer.services.clickhouse.v2.get_reader", return_value=_InputReader(value)
+    ):
+        result = automation_destinations.write_dataset_spans(
+            ["span-1"],
+            dataset,
+            [{"column_id": str(column.pk), "span_field": "input"}],
+            project,
+        )
+
+    cells = Cell.no_workspace_objects.filter(dataset=dataset)
+    stored = list(cells.values_list("value", flat=True))
+    assert stored == ([] if cell is None else [cell])
+    assert result["left_out"] == (1 if cell is None else 0)
+
+
+@pytest.fixture
+def shown_tags(monkeypatch):
+    """The two places Observe reads a trace's tags from in ClickHouse:
+    ``ingested`` is its ``traces`` row (None: no row), ``saved`` its saved-tags
+    row (None: no row)."""
+    store = SimpleNamespace(
+        ingested=[], saved=None, saved_reads=0, saved_error=None, mirrored=[]
+    )
+
+    class Analytics:
+        def execute_ch_query(self, query, params, **_kwargs):
+            assert "FROM saved_tags" in query
+            store.saved_reads += 1
+            if store.saved_error:
+                raise store.saved_error
+            [entity_id] = params["saved_entity_ids"]
+            rows = (
+                [{"entity_id": entity_id, "latest_tags": json.dumps(store.saved)}]
+                if store.saved is not None
+                else []
+            )
+            return SimpleNamespace(data=rows)
+
+    def write_ingested(*, tags, **_kwargs):
+        store.ingested = tags
+
+    def write_saved(*, tags, **_kwargs):
+        store.saved = tags
+
+    # This module imports ``trace_tags`` at the top: imported for the first time
+    # under this patch, it would keep the fake service for later tests.
+    monkeypatch.setattr(
+        "tracer.services.clickhouse.v2.query_service.V2AnalyticsQueryService",
+        Analytics,
+    )
+    monkeypatch.setattr(
+        trace_tags,
+        "read_collector_trace_tags",
+        lambda *_args, **_kwargs: store.ingested,
+    )
+    monkeypatch.setattr(trace_tags, "update_collector_trace_tags", write_ingested)
+    monkeypatch.setattr(
+        "tracer.services.clickhouse.v2.saved_tags_writer.write_saved_tags",
+        write_saved,
+    )
+    monkeypatch.setattr(
+        "tracer.services.clickhouse.v2.trace_writer.mirror_traces_to_clickhouse",
+        store.mirrored.extend,
+    )
+    return store
+
+
+@pytest.mark.django_db
+class TestAddTraceTags:
+    """A rule adds its tags to the list Observe shows for the trace."""
+
+    def _collector_trace(self):
+        _org, _ws, _user, project = _setup_tenant()
+        return project, str(uuid.uuid4())
+
+    @pytest.mark.parametrize("saved", [[], [{"name": "vip", "color": "#3B82F6"}]])
+    def test_saved_tags_are_extended_when_a_user_saved_some(
+        self, settings, shown_tags, saved
+    ):
+        settings.FI_SAVED_TAGS_ENABLED = True
+        shown_tags.saved, shown_tags.ingested = saved, ["from-sdk"]
+        project, trace_id = self._collector_trace()
+
+        automation_actions.add_trace_tags(project, trace_id, ["needs-review"])
+
+        assert shown_tags.saved == [*saved, "needs-review"]
+        assert shown_tags.ingested == ["from-sdk"]
+
+    def test_ingested_tags_are_extended_when_nothing_was_saved(
+        self, settings, shown_tags
+    ):
+        settings.FI_SAVED_TAGS_ENABLED = True
+        shown_tags.ingested = ["from-sdk"]
+        project, trace_id = self._collector_trace()
+
+        automation_actions.add_trace_tags(project, trace_id, ["needs-review"])
+
+        assert shown_tags.ingested == ["from-sdk", "needs-review"]
+        assert shown_tags.saved is None
+
+    def test_failed_saved_tags_read_writes_nothing(self, settings, shown_tags):
+        settings.FI_SAVED_TAGS_ENABLED = True
+        shown_tags.saved = ["vip"]
+        shown_tags.saved_error = ServerException("memory limit", code=241)
+        project, trace_id = self._collector_trace()
+
+        with pytest.raises(ServerException):
+            automation_actions.add_trace_tags(project, trace_id, ["needs-review"])
+
+        assert (shown_tags.saved, shown_tags.ingested) == (["vip"], [])
+
+    def test_saved_tags_are_not_read_or_written_with_the_flag_off(
+        self, settings, shown_tags
+    ):
+        settings.FI_SAVED_TAGS_ENABLED = False
+        shown_tags.saved = ["vip"]
+        project, trace_id = self._collector_trace()
+
+        automation_actions.add_trace_tags(project, trace_id, ["needs-review"])
+
+        assert shown_tags.saved_reads == 0
+        assert shown_tags.saved == ["vip"]
+        assert shown_tags.ingested == ["needs-review"]
+
+    def test_postgres_trace_is_tagged_in_both_stores(self, settings, shown_tags):
+        settings.FI_SAVED_TAGS_ENABLED = False
+        shown_tags.ingested = ["from-sdk"]
+        project, _trace_id = self._collector_trace()
+        trace = Trace.objects.create(project=project, name="rest", tags=["from-sdk"])
+
+        automation_actions.add_trace_tags(project, str(trace.id), ["needs-review"])
+
+        trace.refresh_from_db()
+        assert trace.tags == ["from-sdk", "needs-review"]
+        assert shown_tags.ingested == ["from-sdk", "needs-review"]
+        assert shown_tags.mirrored == []
+
+    def test_postgres_trace_without_a_clickhouse_row_is_mirrored(
+        self, settings, shown_tags
+    ):
+        settings.FI_SAVED_TAGS_ENABLED = False
+        shown_tags.ingested = None
+        project, _trace_id = self._collector_trace()
+        trace = Trace.objects.create(project=project, name="rest", tags=[])
+
+        automation_actions.add_trace_tags(project, str(trace.id), ["needs-review"])
+
+        trace.refresh_from_db()
+        assert trace.tags == ["needs-review"]
+        assert shown_tags.mirrored == [trace.pk]

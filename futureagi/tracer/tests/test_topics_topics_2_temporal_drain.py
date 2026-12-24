@@ -45,10 +45,13 @@ class Steps:
         watermark="2026-12-09T10:00:00+00:00",
         warm_due=True,
         warm_fails=False,
+        left=None,
     ):
         self.unit_ids = unit_ids
         self.paused_at = paused_at
         self.watermark = watermark
+        # What a batch adds to its answer, by its place, for units it left.
+        self.left = left or {}
         # Whether the candidates step asks for a warm (``warm`` is the stub).
         self.warm_due = warm_due
         self.warm_fails = warm_fails
@@ -83,6 +86,7 @@ class Steps:
             "failed": 0,
             "billed_credits": 0.0,
             "paused": paused,
+            **self.left.get(index, {}),
         }
 
     @activity.defn(name="topics_advance_watermark")
@@ -226,6 +230,33 @@ async def test_a_scan_cut_short_moves_no_watermark():
     assert [c[0] for c in steps.calls] == ["candidates", "batch", "warm"]
 
 
+EARLIER, LATER = "2026-12-09T09:58:00+00:00", "2026-12-09T10:00:00.500000+00:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("left", "watermark", "outcome"),
+    [
+        # Units still going: found again from where the first of them began,
+        # even when that batch was not the last.
+        ({0: {"waits_from": EARLIER}, 1: {"waits_from": LATER}}, EARLIER, "done"),
+        # One that began after this pass's window holds nothing back.
+        ({1: {"waits_from": LATER}}, "2026-12-09T10:00:00+00:00", "done"),
+        # A unit that got no answer holds back only what came after it.
+        ({0: {"failed": 1, "waits_from": EARLIER}}, EARLIER, "retry"),
+        # From where is not known, or a worker from before said nothing.
+        ({0: {"failed": 1, "waits_from": None}}, None, "retry"),
+        ({0: {"failed": 1}, 1: {"waits_from": EARLIER}}, None, "retry"),
+    ],
+)
+async def test_the_watermark_moves_up_to_the_first_unit_left(left, watermark, outcome):
+    steps = Steps([f"s{i}" for i in range(60)], left=left)
+    result = await _drain(steps)
+    assert result["status"] == outcome
+    moved = [c[1] for c in steps.calls if c[0] == "advance"]
+    assert moved == ([watermark] if watermark else [])
+
+
 @pytest.mark.asyncio
 async def test_a_failed_warm_still_finishes_the_pass():
     steps = Steps(["s1"], warm_fails=True)
@@ -342,6 +373,38 @@ def test_the_sweep_lets_projects_paused_for_credits_go_on(
     monkeypatch.setattr("ee.agenthub.topics.billing", billing, raising=False)
     live.run_sweep_projects({})
     assert seen == [str(config.pk)]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("metered", [True, False], ids=["sent", "meter-down"])
+def test_the_sweep_sends_the_charges_left_behind_once_a_pass(
+    organization, user, observe_project, topics_on, monkeypatch, metered
+):
+    """With the first page of projects, not with every page; and a failure to
+    send them holds up no project."""
+    passes = []
+
+    def send_unsent():
+        passes.append(1)
+        if not metered:
+            raise ConnectionError("down")
+        return 1
+
+    billing = types.ModuleType("ee.agenthub.topics.billing")
+    billing.send_unsent = send_unsent
+    monkeypatch.setitem(sys.modules, "ee.agenthub.topics.billing", billing)
+    monkeypatch.setattr("ee.agenthub.topics.billing", billing, raising=False)
+    monkeypatch.setattr(live, "PROJECT_PAGE", 1)
+    projects = [observe_project, elsewhere(organization, user)]
+    for project in projects:
+        live_config(project)
+
+    first = live.run_sweep_projects({})
+    second = live.run_sweep_projects({"after": first["after"]})
+
+    found = {p["project_id"] for p in first["projects"] + second["projects"]}
+    assert found == {str(project.id) for project in projects}
+    assert len(passes) == 1
 
 
 @pytest.mark.django_db

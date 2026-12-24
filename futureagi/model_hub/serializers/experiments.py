@@ -42,6 +42,7 @@ from model_hub.serializers.experiment_run_scope import (
     ExperimentMetadataField,
     ExperimentSampleSerializer,
     ExperimentSplitRunScopeSerializer,
+    ExperimentTrialReducerSerializer,
     RunMetadataField,
 )
 from model_hub.serializers.results_runs import (
@@ -59,6 +60,7 @@ from model_hub.services.experiment_scope_gate import (
     without_scope_fields,
 )
 from model_hub.services.run_metadata_public import reject_reserved_metadata_keys
+from model_hub.services.trial_reducers import reducer_refusal
 from model_hub.utils.workspace_scope import (
     scoped_column_queryset,
     scoped_dataset_queryset,
@@ -1059,7 +1061,7 @@ def _normalize_mcp_arguments(arguments):
                     "column": column,
                     "path": path_val,
                 }
-                variable_mapping[arg_name] = f"{column}::{path}"
+                variable_mapping[arg_name] = f"{column}::{path_val}"
             else:
                 normalized[arg_name] = {"kind": "column", "column": column}
                 variable_mapping[arg_name] = column
@@ -1092,6 +1094,13 @@ class McpToolExperimentSettingsSerializer(_HttpStrictSerializer):
         many=True, required=False, default=list, max_length=64
     )
 
+    def validate_side_effects(self, value):
+        from model_hub.services.http_experiment_source import MCP_CALLS_ARE_REAL
+
+        if value != "real":
+            raise serializers.ValidationError(MCP_CALLS_ARE_REAL)
+        return value
+
     def validate(self, data):
         tool = str(data.get("tool") or "").strip()
         if not tool:
@@ -1102,9 +1111,23 @@ class McpToolExperimentSettingsSerializer(_HttpStrictSerializer):
             )
         except serializers.ValidationError as exc:
             raise serializers.ValidationError({"arguments": exc.detail}) from exc
+        server = data["server"]
+        if server.get("env"):
+            raise serializers.ValidationError(
+                {
+                    "server": (
+                        "Environment variables belong to a server that a command "
+                        "starts. Send this server its token with auth."
+                    )
+                }
+            )
+        env_secret = str(server.get("env_secret") or "").strip()
         try:
             auth_headers = _a2a_auth_headers(
-                data.get("auth"), target_label="MCP servers"
+                # The older single secret is sent as list-tools and call send it.
+                data.get("auth")
+                or (env_secret and {"kind": "bearer", "secret": env_secret}),
+                target_label="MCP servers",
             )
         except serializers.ValidationError as exc:
             raise serializers.ValidationError({"auth": exc.detail}) from exc
@@ -1426,6 +1449,14 @@ class ExperimentCreateV2Serializer(
         required=False,
         help_text="Number of attempts to run per row (1 to 10). Omitted, each row runs once.",
     )
+    trial_reducer = ExperimentTrialReducerSerializer(
+        required=False,
+        help_text=(
+            "How a row's trials become the row's one value in the results table and "
+            "the leaderboard. It needs trials of 2 or more. Omitted, a row is the "
+            "mean of its trials."
+        ),
+    )
     max_concurrency = serializers.IntegerField(
         min_value=1,
         max_value=50,
@@ -1520,6 +1551,10 @@ class ExperimentCreateV2Serializer(
             raise serializers.ValidationError(
                 {"trials": "Multiple trials require an LLM experiment."}
             )
+        if "trial_reducer" in data:
+            refusal = reducer_refusal(data["trial_reducer"], trials or 1)
+            if refusal:
+                raise serializers.ValidationError({"trial_reducer": refusal})
 
         for i, entry in enumerate(data.get("prompt_config", [])):
             if entry.get("target_type") == "harness":
@@ -1772,8 +1807,10 @@ OPENS_IN_FULL_RESULTS_HELP = (
     "includes experiments created before runs were recorded, and experiments "
     "with a variant that has no counted run: one that calls an HTTP endpoint, "
     "one run with an unversioned prompt, or one added by a classic rerun or "
-    "append. On the detail it is null in a create, update or append response "
-    "when it could not be read."
+    "append. It is also false while the newest results are not in a run: after "
+    "an evaluation that is composite or gives labels without scores, or a rerun "
+    "beside one, until a whole rerun without it has finished. On the detail it "
+    "is null in a create, update or append response when it could not be read."
 )
 
 
@@ -1790,9 +1827,12 @@ def with_full_results(queryset):
     not a quick test, on a live version of the experiment's own dataset, in
     that dataset's organization and workspace. The classic tables hold every
     variant, so any other experiment opens in the original results view and is
-    never shown in part.
+    never shown in part. The runs must also be the newest results: while work
+    that no run records (a composite evaluation, labels without scores, or a
+    rerun beside one) is only in the cells, the original view is the one that
+    shows it (services/experiment_submit.py, CELLS_NEWER_KEY).
 
-    Two bare Exists annotations: on a grouped list query Django groups a
+    Bare Exists annotations: on a grouped list query Django groups a
     subquery by its outer columns (here the experiment primary key, already
     grouped), never by the subquery itself.
     """
@@ -1802,6 +1842,7 @@ def with_full_results(queryset):
         NativeExperimentSnapshot,
         NativeRunBinding,
     )
+    from model_hub.services.experiment_submit import CELLS_NEWER_KEY
 
     # live_runs filters workspace_id=dataset.workspace_id, which matches a null
     # version workspace when the dataset's workspace is null.
@@ -1834,7 +1875,8 @@ def with_full_results(queryset):
         run__metadata__native_identity__execution_id=OuterRef(
             "legacy_prompt_config___http_execution__admission_id"
         ),
-    )
+        # It could not be fully recorded: only the cells have its results.
+    ).exclude(run__metadata___futureagi_run_write__has_key="http_recording_error")
     http_variant = Q(legacy_prompt_config__target_type="http")
     variant_missing_from_runs = ExperimentDatasetTable.no_workspace_objects.filter(
         ~Exists(counted_run_of_variant) | (http_variant & ~Exists(current_http_run)),
@@ -1846,9 +1888,15 @@ def with_full_results(queryset):
         pk=OuterRef("snapshot_dataset_id"),
         dataset_config__has_key="_http_appended_rows",
     )
+    # Set by the server when it starts work that writes the cells and no run.
+    cells_newer = Dataset.no_workspace_objects.filter(
+        pk=OuterRef("snapshot_dataset_id"),
+        dataset_config__has_key=CELLS_NEWER_KEY,
+    )
     return queryset.annotate(
         full_results_snapshot=Exists(snapshot),
         full_results_variant_missing=Exists(variant_missing_from_runs),
+        full_results_cells_newer=Exists(cells_newer),
         full_results_http_append=Exists(appended_http_rows),
     )
 
@@ -1858,6 +1906,7 @@ def opens_in_full_results(experiment):
     facts = (
         "full_results_snapshot",
         "full_results_variant_missing",
+        "full_results_cells_newer",
         "full_results_http_append",
     )
     if all(hasattr(experiment, fact) for fact in facts):
@@ -1865,7 +1914,11 @@ def opens_in_full_results(experiment):
     else:
         one = ExperimentsTable._base_manager.filter(pk=experiment.pk)
         values = with_full_results(one).values(*facts).get()
-    if not values["full_results_snapshot"] or values["full_results_variant_missing"]:
+    if (
+        not values["full_results_snapshot"]
+        or values["full_results_variant_missing"]
+        or values["full_results_cells_newer"]
+    ):
         return False
     if not values["full_results_http_append"]:
         return True
@@ -1999,6 +2052,9 @@ class ExperimentDetailV2Serializer(serializers.ModelSerializer):
     )
     limits = ExperimentLimitsSerializer(source="run_policy.limits", read_only=True)
     trials = serializers.IntegerField(source="run_policy.trials", read_only=True)
+    trial_reducer = ExperimentTrialReducerSerializer(
+        source="run_policy.trial_reducer", read_only=True
+    )
     max_concurrency = serializers.IntegerField(
         source="run_policy.max_concurrency", read_only=True
     )
@@ -2025,6 +2081,7 @@ class ExperimentDetailV2Serializer(serializers.ModelSerializer):
             "error_policy",
             "limits",
             "trials",
+            "trial_reducer",
             "max_concurrency",
             "prompt_configs",
             "inline_prompt_configs",
@@ -2317,7 +2374,8 @@ class ExperimentDetailV2Serializer(serializers.ModelSerializer):
                     and template.workspace.organization_id == workspace.organization_id
                 )
             )
-        return template.workspace_id == workspace.id
+        # The eval picker offers a template with no workspace in every workspace.
+        return template.workspace_id in (None, workspace.id)
 
     def get_user_eval_metrics(self, obj):
         # Single query: M2M JOIN + select_related for template/workspace/pinned_version FKs

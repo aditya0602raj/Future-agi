@@ -8,6 +8,7 @@ from drf_yasg.utils import swagger_auto_schema
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
 from model_hub.models.choices import (
@@ -17,6 +18,8 @@ from model_hub.models.choices import (
     SourceChoices,
 )
 from model_hub.models.develop_dataset import Column, Dataset
+from model_hub.services.dataset_schema import rejecting_schema
+from model_hub.services.dataset_share import SharingRefusal, require_saved_edit
 from model_hub.utils.dataset_limit import DatasetLimitOutcome
 from model_hub.views.utils.dataset_limit import (
     DatasetLimitCheckFailed,
@@ -38,9 +41,10 @@ from tracer.serializers.dataset import (
 from tracer.services.clickhouse.read_budget import (
     ReadDeadline,
     ReadDeadlineExceeded,
+    is_clickhouse_query_size_error,
     is_read_budget_error,
 )
-from tracer.services.clickhouse.v2 import get_reader
+from tracer.services.clickhouse.v2 import get_reader, reader_with_server_cap
 from tracer.services.clickhouse.v2.trajectory_hydration import (
     TrajectoryContentUnavailable,
     TrajectoryHydrationUnavailable,
@@ -140,9 +144,17 @@ class DatasetView(BaseModelViewSetMixinWithUserOrg, ModelViewSet):
         if self._export_scope(request, org, workspace) is None:
             return self._gm.bad_request(get_error_message("PROJECT_NOT_FOUND"))
 
+        # Rows picked elsewhere name their project, as the two add routes read it.
+        project_id = validated_data.get("project") or _project_id_from_selected_ids(
+            validated_data.get("trace_ids"),
+            validated_data.get("span_ids"),
+            org,
+            workspace,
+            session_ids=validated_data.get("session_ids"),
+        )
         project = Project.no_workspace_objects.filter(
             workspace_scope_q("workspace", workspace, org),
-            id=validated_data["project"],
+            id=project_id,
             organization=org,
             deleted=False,
         ).first()
@@ -150,7 +162,10 @@ class DatasetView(BaseModelViewSetMixinWithUserOrg, ModelViewSet):
             return self._gm.bad_request(get_error_message("PROJECT_NOT_FOUND"))
 
         return self._gm.success_response(
-            preview_sources(project, validated_data, request=request)
+            {
+                "project_id": str(project.id),
+                **preview_sources(project, validated_data, request=request),
+            }
         )
 
     @swagger_auto_schema(responses={503: DatasetLimitCheckFailedErrorSerializer})
@@ -174,6 +189,9 @@ class DatasetView(BaseModelViewSetMixinWithUserOrg, ModelViewSet):
 
             if bulk_sync:
                 validate_import_mapping(mapping_config, new_columns=True)
+            if not select_all:
+                _check_selection_size(trace_ids)
+                _check_selection_size(span_ids)
 
             org = _request_organization(request)
             workspace = _request_workspace(request)
@@ -319,6 +337,9 @@ class DatasetView(BaseModelViewSetMixinWithUserOrg, ModelViewSet):
                     validate_import_mapping(mapping_config, new_columns=False)
                 if new_mapping_config:
                     validate_import_mapping(new_mapping_config, new_columns=True)
+            if not select_all:
+                _check_selection_size(trace_ids)
+                _check_selection_size(span_ids)
 
             org = _request_organization(request)
             workspace = _request_workspace(request)
@@ -335,6 +356,8 @@ class DatasetView(BaseModelViewSetMixinWithUserOrg, ModelViewSet):
             except Dataset.DoesNotExist:
                 logger.exception(f"Dataset with id {dataset_id} does not exist.")
                 return self._gm.bad_request(get_error_message("DATASET_NOT_FOUND"))
+            require_saved_edit(request, dataset)
+            _refuse_names_of_result_columns(dataset, new_mapping_config)
 
             if (
                 project
@@ -456,8 +479,18 @@ class DatasetView(BaseModelViewSetMixinWithUserOrg, ModelViewSet):
                     "dataset_id": str(dataset.id),
                     "status": "processing",
                     "message": "Data is being added to existing dataset in background.",
+                    # The rows are read later, so the person is told now that
+                    # the worker leaves out the ones the schema refuses.
+                    **(
+                        {"schema_enforced": True}
+                        if rejecting_schema(dataset) is not None
+                        else {}
+                    ),
                 }
             )
+
+        except SharingRefusal as refused:
+            return Response(refused.detail, status=refused.status_code)
 
         except (ValidationError, ValueError) as e:
             logger.exception(f"Error in adding to existing dataset:  {str(e)}")
@@ -479,6 +512,29 @@ def _request_organization(request):
 
 def _request_workspace(request):
     return getattr(request, "workspace", None)
+
+
+def _refuse_names_of_result_columns(dataset, new_columns):
+    """Refuse a new column named like a prompt or evaluation column.
+
+    The screens list only plain columns, so they call such a name new. Rows
+    written there would pass for the results of that prompt or evaluation.
+    """
+    name = (
+        Column.no_workspace_objects.filter(
+            dataset=dataset,
+            deleted=False,
+            name__in=[item.get("col_name") for item in new_columns],
+        )
+        .exclude(source=SourceChoices.OTHERS.value)
+        .values_list("name", flat=True)
+        .first()
+    )
+    if name is not None:
+        raise ValueError(
+            f'because "{name}" already holds the results of a prompt, an evaluation '
+            "or another step. Choose another name for the new column."
+        )
 
 
 def _bulk_source_context(source_kind, project_id):
@@ -534,6 +590,28 @@ def _resolve_selected_span_ids(
     raise ValueError("No trace or span ids provided")
 
 
+def _check_selection_size(ids):
+    """Refuse an explicit id list past the row ceiling of a select-all."""
+    if len(ids or ()) > _FILTERED_SELECT_ALL_PAGE_SIZE * _FILTERED_SELECT_ALL_MAX_PAGES:
+        raise ValueError(
+            "The selection is too large to add at once. Select fewer rows and "
+            "try again."
+        )
+
+
+def _roots_of_traces(reader, trace_ids, **scope):
+    """Yield the root spans of the given traces, a chunk of ids per statement.
+
+    The ids are part of the statement text, which ClickHouse limits in size.
+    They are sorted, so the roots come in the order one statement returns.
+    """
+    ids = sorted({str(trace_id) for trace_id in trace_ids})
+    for start in range(0, len(ids), _ROOT_SPAN_LOOKUP_CHUNK_SIZE):
+        yield from reader.roots_by_trace_ids(
+            ids[start : start + _ROOT_SPAN_LOOKUP_CHUNK_SIZE], **scope
+        )
+
+
 def _project_id_from_selected_ids(
     trace_ids, span_ids, organization, workspace, *, session_ids=None
 ):
@@ -541,13 +619,13 @@ def _project_id_from_selected_ids(
         return None
     if trace_ids:
         with get_reader() as reader:
-            spans = reader.roots_by_trace_ids(
-                [str(trace_id) for trace_id in trace_ids],
-                org_id=str(organization.id),
-            )
-        return _first_allowed_project_id(
-            [span.project_id for span in spans], organization, workspace
-        )
+            project_ids = [
+                span.project_id
+                for span in _roots_of_traces(
+                    reader, trace_ids, org_id=str(organization.id)
+                )
+            ]
+        return _first_allowed_project_id(project_ids, organization, workspace)
 
     if span_ids:
         with get_reader() as reader:
@@ -585,7 +663,8 @@ def _project_id_from_selected_ids(
 
 
 def _first_allowed_project_id(project_ids, organization, workspace):
-    ids = [str(project_id) for project_id in project_ids if project_id]
+    # One entry per selected row, nearly always the same project.
+    ids = list({str(project_id) for project_id in project_ids if project_id})
     if not ids:
         return None
     return (
@@ -621,24 +700,24 @@ def _root_span_ids_for_trace_ids(request, trace_ids, project_id=None):
     org = _request_organization(request)
     workspace = _request_workspace(request)
     with get_reader() as reader:
-        ch_spans = reader.roots_by_trace_ids(
-            trace_id_list,
-            project_id=str(project_id) if project_id else None,
-            org_id=None if project_id else str(org.id),
-        )
+        # Only the ids are kept: a root carries its input and output.
+        roots = [
+            (str(span.id), str(span.project_id))
+            for span in _roots_of_traces(
+                reader,
+                trace_id_list,
+                project_id=str(project_id) if project_id else None,
+                org_id=None if project_id else str(org.id),
+            )
+        ]
 
     if not project_id:
         allowed_project_ids = _allowed_project_id_strings(
-            [span.project_id for span in ch_spans], org, workspace
+            {root_project_id for _root_id, root_project_id in roots}, org, workspace
         )
-        ch_spans = [
-            span for span in ch_spans if str(span.project_id) in allowed_project_ids
-        ]
+        roots = [root for root in roots if root[1] in allowed_project_ids]
 
-    if ch_spans:
-        return [str(span.id) for span in ch_spans]
-
-    return []
+    return [root_id for root_id, _root_project_id in roots]
 
 
 def _span_ids_for_span_ids(request, span_ids, project_id=None):
@@ -787,22 +866,50 @@ def _span_ids_for_select_all(request, project_id, trace_ids, span_ids, filters=N
     # Legacy payload without ``filters``: every live row in the project minus
     # the exclusions. The grid always sends its filters now, because this path
     # ignores the time window and filters the user's count was taken under.
+    # It keeps the row ceiling and the wall of a filtered select-all. The LIMIT
+    # bounds the ids held here, not the scan, so the server stops that itself.
     org = _request_organization(request)
-    with get_reader() as reader:
-        if trace_ids is not None:
-            ch_span_ids = reader.root_ids_by_project(
-                str(project_id),
-                org_id=str(org.id),
-                exclude_trace_ids=[str(trace_id) for trace_id in trace_ids],
-            )
-        elif span_ids is not None:
-            ch_span_ids = reader.ids_by_project(
-                str(project_id),
-                org_id=str(org.id),
-                exclude_ids=[str(span_id) for span_id in span_ids],
-            )
-        else:
-            ch_span_ids = []
+    row_ceiling = _FILTERED_SELECT_ALL_PAGE_SIZE * _FILTERED_SELECT_ALL_MAX_PAGES
+    try:
+        with reader_with_server_cap(_FILTERED_SELECT_ALL_WALL_MS, get_reader) as reader:
+            if trace_ids is not None:
+                ch_span_ids = reader.root_ids_by_project(
+                    str(project_id),
+                    org_id=str(org.id),
+                    exclude_trace_ids=[str(trace_id) for trace_id in trace_ids],
+                    limit=row_ceiling + 1,
+                )
+            elif span_ids is not None:
+                ch_span_ids = reader.ids_by_project(
+                    str(project_id),
+                    org_id=str(org.id),
+                    exclude_ids=[str(span_id) for span_id in span_ids],
+                    limit=row_ceiling + 1,
+                )
+            else:
+                ch_span_ids = []
+    except Exception as exc:
+        if is_clickhouse_query_size_error(exc):
+            raise ValueError(
+                "Too many rows are excluded from the selection. Send filters "
+                "that leave them out and try again."
+            ) from exc
+        if not is_read_budget_error(exc):
+            raise
+        logger.warning(
+            "dataset_select_all_read_over_budget",
+            project_id=str(project_id),
+            error_type=type(exc).__name__,
+        )
+        raise ValueError(
+            "The selection took too long to read. Send filters with a time "
+            "range and try again."
+        ) from exc
+    if len(ch_span_ids) > row_ceiling:
+        raise ValueError(
+            "The selection is too large to add at once. Send filters with a "
+            "time range and try again."
+        )
 
     return ch_span_ids
 

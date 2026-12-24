@@ -197,12 +197,14 @@ export function getDefaultValues(nodeData) {
   }
 
   if (nodeData?.type === NODE_TYPES.HTTP_REQUEST) {
+    // A JSON body is stored parsed; the form edits it as text.
+    const body = mergedConfig?.body ?? "";
     return {
       ...baseValues,
       method: mergedConfig?.method || "GET",
       url: mergedConfig?.url || "",
       headers: mergedConfig?.headers || {},
-      body: mergedConfig?.body ?? "",
+      body: typeof body === "string" ? body : JSON.stringify(body, null, 2),
       authType: mergedConfig?.auth?.type || "none",
       authToken: mergedConfig?.auth?.token || "",
       authUsername: mergedConfig?.auth?.username || "",
@@ -402,6 +404,9 @@ export function mapNodeDetailToNodeData(apiNode, existingNode) {
       ...existingNode?.data,
       label: apiNode.name || existingNode?.data?.label,
       ports: apiNode.ports || existingNode?.data?.ports || [],
+      // Changed only through the API, so the server's copy is the current one.
+      ...(nodeType === NODE_TYPES.API_STEP &&
+        apiNode.config && { config: apiNode.config }),
     },
   };
 }

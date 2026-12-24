@@ -45,6 +45,10 @@ from agentic_eval.core.utils.jinja_utils import (
     render_variables,
     replace_placeholders_literally,
 )
+from agentic_eval.core.utils.judged_examples import (
+    is_judged_example,
+    judged_example_text,
+)
 from agentic_eval.core.utils.llm_payloads import (
     choices_judge_instructions,
     compute_choices_failure,
@@ -393,6 +397,9 @@ def _format_static_few_shot_examples(
     for example in examples:
         if not isinstance(example, dict):
             continue
+        if is_judged_example(example):
+            blocks.append(judged_example_text(example, len(blocks) + 1))
+            continue
         inp = example.get("input")
         out = example.get("output")
         score = example.get("score")
@@ -630,8 +637,8 @@ def _build_openai_media_blocks(
                     header if header is not None else "application/octet-stream"
                 )
             else:
-                # A URL into the platform's own bucket is read by key for this
-                # organization; any other URL goes through the URL guard.
+                # Our own bucket's keys that name an owner are read for this
+                # organization only; read_media_url says how others are read.
                 body, content_type = read_media_url(
                     url,
                     organization_id,
@@ -678,7 +685,6 @@ def _sniff_and_keep_url(url: str, kept_media: dict) -> str | None:
 
     from agentic_eval.core.utils import functions as _media_functions
     from tfc.utils.ssrf_guard import SsrfBlocked
-    from tfc.utils.storage_client import storage_endpoint_address
 
     try:
         response = _media_functions.safe_fetch(
@@ -688,7 +694,7 @@ def _sniff_and_keep_url(url: str, kept_media: dict) -> str | None:
             total_timeout=_media_functions._MEDIA_DOWNLOAD_TIMEOUT_SECONDS,
             max_bytes=_KEPT_MEDIA_MAX_BYTES + 1,
             truncate_at_max_bytes=True,
-            refuse_address=storage_endpoint_address,
+            refuse_address=_media_functions.media_refuse_address(url),
         )
     except SsrfBlocked as exc:
         logger.warning("sniff_and_keep_url_blocked", url=url[:120])
@@ -791,8 +797,8 @@ _RENDER_PDF_URL_RE = re.compile(
 # Anthropic key: the provider's public API. The Django setting
 # AGENT_EVAL_DIRECT_PROVIDER_URLS ({"openai": "<base url>"}) can point a
 # provider elsewhere; no environment variable is read, so FALCON_AI_LLM_URL
-# and the *_API_KEY variables stay ignored on this path. Only the E2E image
-# sets it, to reach its mock model.
+# never picks where a saved key goes. Only the E2E image sets it, to reach its
+# mock model.
 _DIRECT_PROVIDER_URLS = {
     "anthropic": "https://api.anthropic.com",
     "openai": "https://api.openai.com",
@@ -808,6 +814,31 @@ def _direct_provider_url(provider: str) -> str:
         if url:
             return url
     return _DIRECT_PROVIDER_URLS.get(provider, _DIRECT_PROVIDER_URLS["openai"])
+
+
+_SERVER_KEY_NAMES = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+}
+
+
+def _server_has_provider_key(provider: str) -> bool:
+    """Whether a self-hosted install's operator set a server-wide key for
+    ``provider`` (.env or Helm), read as ``FalconLLMClient`` reads it. Never on
+    a managed cloud deployment, whose keys are the platform's own."""
+    from tfc.utils.api_call_policy import is_managed_cloud_deployment
+
+    if is_managed_cloud_deployment():
+        return False
+    if provider == "bedrock":
+        import boto3
+
+        return boto3.Session().get_credentials() is not None
+    name = _SERVER_KEY_NAMES.get(provider)
+    if name is None:
+        return False
+    key = os.environ.get("FALCON_AI_API_KEY", os.environ.get(name, ""))
+    return bool(key.strip())
 
 
 _SAFE_OBS_TYPE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
@@ -1158,7 +1189,7 @@ class AgentEvaluator:
             "prompt_tokens": 0,
             "completion_tokens": 0,
         }
-        self.cost = {
+        self.cost: dict[str, Any] = {
             "total_cost": 0,
             "prompt_cost": 0,
             "completion_cost": 0,
@@ -1451,6 +1482,21 @@ class AgentEvaluator:
                 for k in truly_required
                 if k not in kwargs or kwargs.get(k) in (None, "", [], {})
             ]
+            call = kwargs.get("call_context")
+            if (
+                isinstance(call, dict)
+                and call.get("transcript")
+                and (
+                    self.data_injection.get("call_context")
+                    or self.data_injection.get("callContext")
+                )
+            ):
+                # The call came with what was said in it, so an input nobody
+                # mapped is read from it. An ordinary simulation hands over the
+                # call without its transcript: there the input must be mapped.
+                # A mapped input that came back empty (a recording that is not
+                # kept, say) still ends the run.
+                missing = [k for k in missing if k in kwargs]
             if missing:
                 # Name what the mapping did supply (keys only, never values),
                 # so a mapping saved against other variable names reads as a
@@ -2496,10 +2542,12 @@ class AgentEvaluator:
         """Resolve saved workspace/org provider credentials for direct evals.
 
         Workspace credentials take precedence over organization-level fallback
-        via ``LiteLLMModelManager.get_provider_api_key``. Never uses process
-        environment keys or ambient AWS identities; raises
-        ``MissingProviderKeyError`` or ``InvalidProviderKeyError`` before
-        constructing the LLM client when no usable credential is saved.
+        via ``LiteLLMModelManager.get_provider_api_key``. With no key saved for
+        either, a self-hosted install's server-wide OpenAI, Anthropic or
+        Bedrock key is used (``_server_has_provider_key``): the client is then
+        built with no credentials and reads that key itself. Raises
+        ``MissingProviderKeyError``, or ``InvalidProviderKeyError`` for a saved
+        key that is not usable, before constructing the LLM client.
         """
         from agentic_eval.core_evals.run_prompt.litellm_models import (
             InvalidProviderKeyError,
@@ -2541,9 +2589,16 @@ class AgentEvaluator:
                         raise
                     raise exc from None
         else:
-            raw_creds = manager.get_provider_api_key(
-                self.organization_id, provider, self.workspace_id
-            )
+            try:
+                raw_creds = manager.get_provider_api_key(
+                    self.organization_id, provider, self.workspace_id
+                )
+            except MissingProviderKeyError as exc:
+                if isinstance(
+                    exc, InvalidProviderKeyError
+                ) or not _server_has_provider_key(provider):
+                    raise
+                return model, {}
 
         creds = normalize_saved_key_config(raw_creds)
         native_model = model
@@ -2982,6 +3037,9 @@ class AgentEvaluator:
         else:  # "agent" (default)
             agent = AgentLoop(tool_context, conversation)
             agent.MAX_ITERATIONS = 15
+        # A chat ends at its token budget. A verdict must rest on all the
+        # evidence, so an evaluation ends at its iteration limit instead.
+        agent.STOP_AT_TURN_BUDGET = False
 
         # Override the default LLM when inputs require a more capable model.
         if llm_override:
@@ -2999,7 +3057,7 @@ class AgentEvaluator:
                 # Self-hosted without cloud/license can't reach the managed
                 # gateway (activation would fail). Route the eval's own
                 # model through its native provider with the org/workspace's
-                # saved provider credentials.
+                # saved provider credentials, else the server-wide key.
                 derived = self._provider_for_user_model(
                     self._effective_model or self._model
                 )
@@ -3517,7 +3575,15 @@ class AgentEvaluator:
                 completion_tokens=agent.total_output_tokens,
                 total_tokens=agent.total_input_tokens + agent.total_output_tokens,
             )
-            self.cost["total_cost"] = getattr(agent.llm_client, "_gateway_cost", 0) or 0
+            from agentic_eval.core_evals.run_prompt.model_pricing import (
+                platform_model_cost,
+            )
+
+            # Priced by the model that served; its name is not logged.
+            self.cost["total_cost"] = platform_model_cost(
+                getattr(agent, "model_used", "") or self._model or "",
+                getattr(agent.llm_client, "_gateway_cost", 0) or 0,
+            )
 
         logger.info(
             "agent_eval_agent_loop_complete",
@@ -3553,14 +3619,20 @@ class AgentEvaluator:
             from agentic_eval.core_evals.fi_utils.token_count_helper import (
                 calculate_total_cost,
             )
+            from agentic_eval.core_evals.run_prompt.model_pricing import (
+                platform_price_instant,
+            )
 
             # Cost lookup keyed on the configured alias only — never on
             # a gateway-resolved underlying name.
             cost_model = self._model
-            _calculated = calculate_total_cost(cost_model, self.token_usage)
+            _calculated = calculate_total_cost(
+                cost_model, self.token_usage, at=platform_price_instant()
+            )
 
-            # Gateway cost (accumulated across iterations, already factored by service)
-            _gateway_cost = getattr(agent.llm_client, "_gateway_cost", 0) or 0
+            # Gateway cost (accumulated across iterations, already factored by
+            # service), at the price set when the run ended.
+            _gateway_cost = self.cost["total_cost"]
             if _gateway_cost > 0:
                 self.cost.update(
                     {

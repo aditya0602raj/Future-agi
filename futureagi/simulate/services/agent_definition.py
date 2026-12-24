@@ -20,6 +20,9 @@ KNOWLEDGE_BASE_NOT_FOUND = "Knowledge base not found in this workspace."
 SERVER_URL_CHANGE_NEEDS_SECRETS = (
     "Enter the API key and secret again to change the server URL."
 )
+ENDPOINT_URL_CHANGE_NEEDS_KEY = (
+    "Enter the API key again to change where the endpoint URL connects."
+)
 
 
 def scoped_knowledge_base_queryset(
@@ -146,10 +149,13 @@ class WebsocketFields(TypedDict, total=False):
     websocket_headers: dict[str, str] | None
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+
+
 def _destination(url: str) -> tuple[str, str | None, int | str | None]:
     parts = urlsplit(url)
     try:
-        port: int | str | None = parts.port
+        port: int | str | None = parts.port or _DEFAULT_PORTS.get(parts.scheme)
     except ValueError:
         port = parts.netloc.rsplit(":", 1)[-1]
     return parts.scheme, parts.hostname, port
@@ -234,6 +240,17 @@ def refuse_moved_secrets(
     if _typed(api_key) and _typed(api_secret):
         return
     raise CredentialsNeedReentry(SERVER_URL_CHANGE_NEEDS_SECRETS)
+
+
+def moves_endpoint(stored_url: str, new_url: str) -> bool:
+    """Whether a saved key would go to another scheme, host or port. A URL set where
+    none is saved counts as a move: the old one may just have been cleared."""
+    if not new_url or new_url == stored_url:
+        return False
+    # Clients disagree on which host a URL that holds a backslash reaches.
+    if not stored_url or "\\" in stored_url + new_url:
+        return True
+    return _destination(new_url) != _destination(stored_url)
 
 
 def sync_provider_credentials(version, data: ProviderCredentialsInput):

@@ -8,7 +8,14 @@ import { HelmetProvider } from "react-helmet-async";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { h, Null } = vi.hoisted(() => ({
-  h: { nav: null, bodyProps: null, line2Props: null },
+  h: {
+    nav: null,
+    bodyProps: null,
+    line2Props: null,
+    keys: null,
+    hasPending: false,
+    setRowTab: vi.fn(),
+  },
   Null: () => null,
 }));
 
@@ -84,7 +91,7 @@ vi.mock("../../Versions/changeSetStore", () => ({
     byCell: {},
     deletedRowIds: [],
     pendingStatus: {},
-    hasPending: false,
+    hasPending: h.hasPending,
     addOp: () => {},
     revert: () => {},
   }),
@@ -155,7 +162,11 @@ vi.mock("src/api/develop/row-collab", () => ({
   useRowComments: () => ({ data: undefined }),
 }));
 vi.mock("../useRowNavigation", () => ({ default: () => h.nav }));
-vi.mock("../useRowViewShortcuts", () => ({ default: () => {} }));
+vi.mock("../useRowViewShortcuts", () => ({
+  default: (options) => {
+    h.keys = options;
+  },
+}));
 vi.mock("../useRowViewUrl", () => ({
   default: () => ({
     rowId: "R",
@@ -164,7 +175,7 @@ vi.mock("../useRowViewUrl", () => ({
     editField: null,
     openRow: () => {},
     closeRow: () => {},
-    setRowTab: () => {},
+    setRowTab: h.setRowTab,
     setFull: () => {},
     clearEditField: () => {},
   }),
@@ -241,6 +252,36 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   h.nav = null;
+  h.hasPending = false;
+});
+
+describe("Row view Cmd+S", () => {
+  it("saves a version only while changes wait for one", () => {
+    phone(false);
+    render(ui());
+    // Without this handler Cmd+S applies the open editor (useRowKeyboardNav).
+    expect(h.keys.onSaveVersion).toBeUndefined();
+    expect(h.keys.onSubmit).toBeTypeOf("function");
+    cleanup();
+    h.hasPending = true;
+    render(ui());
+    expect(h.keys.onSaveVersion).toBeTypeOf("function");
+  });
+});
+
+describe("Row view tab keys", () => {
+  it("1–4 switch the tab, but answer the label inside the label form", () => {
+    phone(false);
+    render(ui());
+    const form = document.createElement("div");
+    form.setAttribute("data-row-label-form", "");
+    const star = form.appendChild(document.createElement("button"));
+    h.setRowTab.mockClear();
+    h.keys.onTab({ key: "2", target: star });
+    expect(h.setRowTab).not.toHaveBeenCalled();
+    h.keys.onTab({ key: "2", target: document.body });
+    expect(h.setRowTab).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("Row view key strip on phones", () => {

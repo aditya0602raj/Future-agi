@@ -5626,20 +5626,26 @@ const LLMTracingView = ({ mode = "project", userIdForUserMode = null }) => {
                   // onClose (not onSuccess) does the deselect/refresh —
                   // the popover stays open across multiple tag adds; we
                   // only want to flush selection state when the user is
-                  // done and closes the popover.
+                  // done and closes the popover. As after a delete, only
+                  // refreshAll makes the grids forget the pages they have
+                  // read, so the new tags show at once.
+                  refreshAll();
                   if (projectSource === PROJECT_SOURCE.SIMULATOR) {
                     primaryCallLogsGridRef.current?.deselectAll?.();
                     compareCallLogsGridRef.current?.deselectAll?.();
                     setSelectedCallIds([]);
                   } else if (selectedTab === "trace") {
-                    refreshGridRef(primaryTraceGridRef, { purge: true });
                     deselectGridRef(primaryTraceGridRef);
                   } else {
-                    refreshGridRef(primarySpanGridRef, { purge: true });
                     deselectGridRef(primarySpanGridRef);
                   }
                   setTagsAnchorEl(null);
                   setTagsBulkItems([]);
+                }}
+                onSuccess={() => {
+                  // Saved after the popover was closed: the refresh above
+                  // read the list before these tags were stored.
+                  if (!tagsAnchorEl) refreshAll();
                 }}
                 bulkItems={tagsBulkItems}
               />
@@ -5835,12 +5841,19 @@ const LLMTracingView = ({ mode = "project", userIdForUserMode = null }) => {
                 // Only after a delete: a refused or failed one keeps the
                 // selection so it can be retried.
                 setDeleteTracesOpen(false);
-                refreshGridRef(primaryTraceGridRef, { purge: true });
+                // The grids keep the pages they have read; only this refresh
+                // makes them forget those, so the deleted rows leave at once.
+                refreshAll();
                 deselectGridRef(primaryTraceGridRef);
                 if (selectedGraph === "compare") {
-                  refreshGridRef(compareTraceGridRef, { purge: true });
                   deselectGridRef(compareTraceGridRef);
                 }
+              }}
+              onOutcomeUnknown={() => {
+                // The server may still be deleting: show what is left and
+                // keep the selection, so what stays can be deleted again.
+                setDeleteTracesOpen(false);
+                refreshAll();
               }}
             />
             <Suspense fallback={null}>

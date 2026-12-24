@@ -32,6 +32,8 @@ STARTUP_SAFE_MANAGEMENT_COMMANDS = frozenset(
         # Lists the staff accounts the admin code step would refuse, before
         # ADMIN_REQUIRE_2FA is turned on; reads users and writes nothing.
         "admin_staff_without_authenticator",
+        # Counts gateway connectors in a PostgreSQL read-only transaction.
+        "agentcc_check_catalog_refs",
         "omega_hub_maintainer",
         "generate_swagger",
         "provision_sql_reader",
@@ -95,6 +97,21 @@ OPERATOR_STARTUP_MUTATION_COMMANDS = frozenset(
         # Converts plaintext agent provider keys to ciphertext after a deploy.
         "encrypt_agent_api_keys",
         "encrypt_provider_credentials",
+        # Encrypts gateway org-config secrets stored in clear (dry run without
+        # --apply). No upgrade step runs it: see the command.
+        "agentcc_encrypt_org_config_secrets",
+        # --fix repairs key metadata; the report form (without it) is admitted
+        # by _agentcc_check_key_org_report_only.
+        "agentcc_check_key_org",
+        # Registers (--add) or revokes the public keys that sign the Console's
+        # model calls; _console_run_signer_keys_read_only admits the list.
+        "agentcc_console_run_signer_keys",
+        # Steps the release notes and guides tell an operator to run by hand.
+        "agentcc_mcp_migrate_secrets",
+        "agentcc_siem_deliver",
+        "encrypt_monitor_webhooks",
+        "prepare_feed_escalation_evidence",
+        "scrub_call_metadata_keys",
         "harness_versions_backfill",
         "integrations_reencrypt",
         "migrate",
@@ -336,6 +353,22 @@ def _is_uuid(value: str) -> bool:
     return True
 
 
+def _agentcc_check_key_org_report_only(options: list[str]) -> bool:
+    """The read-only report: bare or ``--org <uuid>``, never ``--fix``."""
+    return not options or (
+        len(options) == 2 and options[0] == "--org" and _is_uuid(options[1])
+    )
+
+
+def _console_run_signer_keys_read_only(options: list[str]) -> bool:
+    """Permit listing the keys (no option) and the help text.
+
+    Closed forms only: ``--add``, ``--revoke``, their argparse abbreviations and
+    unknown future flags stay blocked unless authorized as an operator mutation.
+    """
+    return options in ([], ["-h"], ["--help"])
+
+
 def _seal_org_api_keys_read_only(options: list[str]) -> bool:
     """Permit read-only ``seal_org_api_keys --status`` / ``--dry-run`` / ``--check`` inspections."""
     read_only_flags = {"--status", "--dry-run", "--check"}
@@ -458,6 +491,15 @@ def guarded_management_command(argv: list[str]) -> str | None:
     if os.getenv("SERVICE_TYPE") == SEARCH_ATTRIBUTE_REGISTRAR_SERVICE_TYPE:
         return command
     if command is None or command in STARTUP_SAFE_MANAGEMENT_COMMANDS:
+        return None
+    if command == "agentcc_check_key_org" and _agentcc_check_key_org_report_only(
+        argv[argv.index(command) + 1 :]
+    ):
+        return None
+    if (
+        command == "agentcc_console_run_signer_keys"
+        and _console_run_signer_keys_read_only(argv[argv.index(command) + 1 :])
+    ):
         return None
     if command == "seal_org_api_keys" and _seal_org_api_keys_read_only(
         argv[argv.index(command) + 1 :]

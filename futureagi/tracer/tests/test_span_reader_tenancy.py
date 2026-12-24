@@ -154,7 +154,8 @@ def test_project_ids_scope_binds_an_in_predicate(method):
     assert params["pids"] == (OWN, FOREIGN)
 
 
-# The SQL a caller that already passed ``project_id`` sent before this change.
+# The SQL a caller that already passed ``project_id`` sent before the scope
+# check; ``get`` also names the newest-copy order it shares with project_ids.
 def _dev_sql():
     heavy, lean = _active_select_sql(True), _active_select_sql(False)
     return {
@@ -162,8 +163,10 @@ def _dev_sql():
             lambda r: r.get("span-1", project_id=OWN),
             _dedup_sql(
                 "id = %(span_id)s AND project_id = %(pid)s",
-                "LIMIT 1",
+                "ORDER BY _dedup_version DESC, project_id_str DESC,"
+                " trace_id DESC, start_time DESC LIMIT 1",
                 include_heavy=True,
+                extra_inner=("_version AS _dedup_version",),
             ),
             {"span_id": "span-1", "pid": OWN},
         ),
@@ -238,6 +241,81 @@ def test_scoped_read_sql_is_unchanged(method, settings):
     assert sent_params == params
     expected_settings = {} if method == "get" else _FINAL_SKIP_INDEX_SETTINGS
     assert sent_settings == expected_settings
+
+
+def test_optional_bounds_only_narrow_the_scoped_read(settings):
+    """``get(trace_id=)`` reads one trace's copy of a span id, and
+    ``list_by_trace(limit=)`` the earliest spans of a trace. Both keep the
+    tenant scope of the read without them."""
+    settings.FI_TRAJECTORY_STORE_READ_ENABLED = False
+    client = _RecordingClient()
+    reader = _reader(client)
+
+    reader.get("span-1", project_id=OWN, trace_id=TRACE)
+    sql, params, _ = client.calls[-1]
+    # Filtered with the ids every version of a row shares, before the dedup.
+    assert (
+        "id = %(span_id)s AND project_id = %(pid)s AND trace_id = %(trace_id)s"
+        in (sql.split("LIMIT 1 BY", 1)[0])
+    )
+    assert params == {"span_id": "span-1", "pid": OWN, "trace_id": TRACE}
+
+    reader.list_by_trace(TRACE, project_id=OWN, limit=5)
+    sql, params, sent_settings = client.calls[-1]
+    assert sql.endswith("ORDER BY start_time, id LIMIT %(limit)s")
+    assert params == {"trace_id": TRACE, "pid": OWN, "limit": 5}
+    assert sent_settings == _FINAL_SKIP_INDEX_SETTINGS
+
+
+@pytest.mark.parametrize(
+    "limit,filled",
+    [(None, False), (4, False), (3, True)],
+    ids=["no-limit", "under-the-limit", "at-the-limit"],
+)
+def test_list_by_trace_limit_counts_a_twice_stored_span_once(limit, filled, settings):
+    """A span stored under two sort keys is two rows, returned as one span.
+    Where the copies filled the limit, the spans they kept out are read too, so
+    a caller that asks for one more than it serves still sees an overflow."""
+    settings.FI_TRAJECTORY_STORE_READ_ENABLED = False
+
+    def row(span_id, name):
+        values = {
+            **dict.fromkeys(span_reader._DATA_KEYS, ""),
+            "id": span_id,
+            "project_id": OWN,
+            "name": name,
+            "start_time": datetime(2026, 9, 22, tzinfo=UTC),
+            "attrs_string": {},
+            "attrs_number": {},
+            "attrs_bool": {},
+        }
+        return tuple(values[key] for key in span_reader._DATA_KEYS)
+
+    class _Client(_RecordingClient):
+        def query(self, sql, parameters=None, settings=None):
+            result = super().query(sql, parameters, settings)
+            if "repeated_ids" in parameters:
+                newest = [row(sid, "newest") for sid in parameters["repeated_ids"]]
+                return SimpleNamespace(result_rows=newest)
+            if "LIMIT 1 BY project_id, id" in sql:
+                return SimpleNamespace(result_rows=[(OWN, sid) for sid in "abc"])
+            return result
+
+    client = _Client(rows=[row("a", "one"), row("a", "two"), row("b", "only")])
+
+    spans = _reader(client).list_by_trace(TRACE, project_id=OWN, limit=limit)
+
+    expected = [("a", "newest"), ("b", "only")]
+    if filled:
+        expected.append(("c", "newest"))
+        sql, params, sent_settings = client.calls[1]
+        assert sql.endswith(
+            "ORDER BY start_time, id LIMIT 1 BY project_id, id LIMIT %(limit)s"
+        )
+        assert params == client.calls[0][1]
+        assert sent_settings == _FINAL_SKIP_INDEX_SETTINGS
+    assert [(span.id, span.name) for span in spans] == expected
+    assert len(client.calls) == (3 if filled else 2)
 
 
 def _items_v1_row(project_id, *, span_id, input_hash, content):
@@ -1097,10 +1175,57 @@ def test_ids_by_project_limit_bounds_the_read():
     assert "lim" not in params
 
 
+@pytest.mark.parametrize(
+    "limit,statements",
+    [(None, 1), (4, 1), (3, 2)],
+    ids=["no-limit", "under-the-limit", "at-the-limit"],
+)
+def test_ids_by_project_lists_a_twice_stored_span_once(limit, statements):
+    """An id that came back twice is returned once. Only where the copies
+    filled the limit, so that ids past it may be missing, is the list read
+    again by id; every other read sends its one statement."""
+
+    class _Client(_RecordingClient):
+        def query(self, sql, parameters=None, settings=None):
+            result = super().query(sql, parameters, settings)
+            if "LIMIT 1 BY id" in sql:
+                return SimpleNamespace(result_rows=[("a",), ("b",), ("c",)])
+            return result
+
+    client = _Client(rows=[("a",), ("a",), ("b",)])
+
+    ids = _reader(client).ids_by_project(OWN, limit=limit)
+
+    assert ids == (["a", "b", "c"] if statements == 2 else ["a", "b"])
+    assert len(client.calls) == statements
+    if statements == 2:
+        sql, params, _ = client.calls[-1]
+        assert sql.endswith("ORDER BY start_time, id LIMIT 1 BY id LIMIT %(lim)s")
+        assert params == client.calls[0][1]
+
+
 def test_ids_by_project_non_positive_limit_reads_nothing():
     client = _RecordingClient(rows=[("span-1",)])
     assert _reader(client).ids_by_project(OWN, limit=0) == []
     assert client.calls == []
+
+
+def test_root_ids_by_project_limit_bounds_the_read():
+    client = _RecordingClient(rows=[("root-1",)])
+    reader = _reader(client)
+
+    assert reader.root_ids_by_project(OWN, limit=3) == ["root-1"]
+    sql, params, _ = client.calls[-1]
+    assert sql.endswith("ORDER BY trace_id, start_time, id LIMIT %(lim)s")
+    assert params["lim"] == 3
+
+    reader.root_ids_by_project(OWN)
+    sql, params, _ = client.calls[-1]
+    assert sql.endswith("ORDER BY trace_id, start_time, id")
+    assert "lim" not in params
+
+    assert reader.root_ids_by_project(OWN, limit=0) == []
+    assert len(client.calls) == 2
 
 
 def _run_evaluation_setup(organization, workspace, custom_eval_config):

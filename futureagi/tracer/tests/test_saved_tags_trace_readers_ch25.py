@@ -19,7 +19,13 @@ from uuid import uuid4
 import pytest
 
 from tracer.models.project import Project
-from tracer.services.clickhouse.v2 import saved_tags_writer
+from tracer.models.trace import Trace
+from tracer.services import trace_tags
+from tracer.services.clickhouse.v2 import (
+    collector_tombstones,
+    saved_tags_writer,
+    trace_writer,
+)
 from tracer.services.clickhouse.v2.query_builders.filters import (
     ClickHouseFilterBuilderV2,
 )
@@ -35,6 +41,8 @@ from tracer.services.clickhouse.v2.saved_tags_writer import (
     ENTITY_TRACE,
     write_saved_tags,
 )
+from tracer.services.public_query import service as public_service
+from tracer.services.public_query.builder import PublicObserveQueryBuilder
 from tracer.tests._ch_seed import _TRACES_COLUMNS, seed_ch_spans
 from tracer.tests.test_ch25_trace_detail_v2 import (
     _FakeAnalytics,
@@ -338,6 +346,66 @@ def test_filter_empty_project_scope_reads_no_saved_tags(saved_ch):
 
 
 # --------------------------------------------------------------------------- #
+# Public API
+# --------------------------------------------------------------------------- #
+class _NativeAnalytics:
+    """Runs the public API's statements on the private database."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def execute_ch_query(self, query, params=None, timeout_ms=None, **_):
+        rows, columns = self.client.execute(query, params or {}, with_column_types=True)
+        names = [name for name, _type in columns]
+        return _FakeResult([dict(zip(names, row, strict=True)) for row in rows])
+
+
+@pytest.fixture
+def public_ch(saved_ch, monkeypatch):
+    analytics = _NativeAnalytics(saved_ch.native)
+
+    def execute(query, params, deadline=None):
+        return analytics.execute_ch_query(query, params).data
+
+    for module in (trace_tags, collector_tombstones):
+        monkeypatch.setattr(module, "V2AnalyticsQueryService", lambda: analytics)
+    monkeypatch.setattr(public_service, "_execute", execute)
+    monkeypatch.setattr(collector_tombstones, "clickhouse_reads_enabled", lambda: True)
+    monkeypatch.setattr(trace_writer, "_get_client", lambda: saved_ch.http)
+    return saved_ch
+
+
+def test_public_api_edits_and_shows_the_saved_tags(public_ch, observe_project):
+    project_id = str(observe_project.id)
+    edited = _seed_trace(public_ch, project_id, ingested=["old"])
+    fresh = _seed_trace(public_ch, project_id, ingested=["old"])
+    vip = {"name": "vip", "color": "#abc"}
+    _save(project_id, edited, [vip])
+
+    result = trace_tags.tag_traces(
+        observe_project, [edited, fresh], add=["billing"], remove=["old"]
+    )
+
+    assert result.updated == [edited, fresh]
+    # The app's trace list and the public filter show the edit.
+    assert _list_tags(public_ch, project_id, [edited, fresh]) == {
+        edited: [vip, "billing"],
+        fresh: ["billing"],
+    }
+    assert _filter_matches(public_ch, project_id, "contains", ["billing"]) == {
+        edited,
+        fresh,
+    }
+    # The public trace read shows the same tags, by name.
+    builder = PublicObserveQueryBuilder(project_id=project_id)
+    rows = [{"trace_id": edited}, {"trace_id": fresh}]
+    assert public_service._trace_tags(builder, rows, ("tags",)) == {
+        edited: ["vip", "billing"],
+        fresh: ["billing"],
+    }
+
+
+# --------------------------------------------------------------------------- #
 # Trace detail
 # --------------------------------------------------------------------------- #
 def _patch_withheld_run(stack):
@@ -366,15 +434,15 @@ def _patch_withheld_run(stack):
 
 
 class _DetailAnalytics(_FakeAnalytics):
-    """Serves the span reads from the fake and the saved-tags reads from the
-    private database."""
+    """Serves the span reads from the fake and the tag reads (saved tags, and
+    the tags of a ``traces`` row) from the private database."""
 
     def __init__(self, client, **kwargs):
         super().__init__(**kwargs)
         self.client = client
 
     def execute_ch_query(self, query, params=None, timeout_ms=None, **kwargs):
-        if "saved_entity_type" in (params or {}):
+        if {"saved_entity_type", "tag_trace_id"} & set(params or {}):
             result = self.client.query(query, parameters=params)
             return _FakeResult(list(result.named_results()))
         return super().execute_ch_query(query, params, timeout_ms, **kwargs)
@@ -445,6 +513,92 @@ def test_detail_postgres_backed_trace(saved_ch, saved, expected):
     detail = _detail(saved_ch, project_id, trace_id, pg_tags=["pg"])
 
     assert detail["trace"]["tags"] == expected
+
+
+# --------------------------------------------------------------------------- #
+# The Observe tag edit of a collector trace while saved tags are off, as on a
+# ClickHouse without the ``saved_tags`` table
+# --------------------------------------------------------------------------- #
+def _tag(client, trace_id, tags):
+    return client.patch(
+        f"/tracer/trace/{trace_id}/tags/", {"tags": tags}, format="json"
+    )
+
+
+@pytest.fixture
+def no_saved_tags(settings):
+    settings.FI_SAVED_TAGS_ENABLED = False
+
+
+def test_a_collector_trace_can_be_tagged_while_saved_tags_are_off(
+    public_ch, no_saved_tags, auth_client, observe_project
+):
+    project_id = str(observe_project.id)
+    trace_id = _seed_trace(public_ch, project_id)
+    other = _seed_trace(public_ch, project_id, ingested=["old"])
+
+    # What the tag dialog sends: names with a colour.
+    response = _tag(
+        auth_client, trace_id, [{"name": "vip", "color": "#7857FC"}, "beta"]
+    )
+
+    assert response.status_code == 200, response.json()
+    assert response.json()["result"] == {"id": trace_id, "tags": ["vip", "beta"]}
+    # The list, the tag filter and the drawer all show the edit.
+    assert _list_tags(public_ch, project_id, [trace_id, other]) == {
+        trace_id: ["vip", "beta"],
+        other: ["old"],
+    }
+    assert _filter_matches(public_ch, project_id, "contains", ["vip"]) == {trace_id}
+    detail = _detail(public_ch, project_id, trace_id)
+    assert detail["trace"]["tags"] == ["vip", "beta"]
+    # Only the tags changed: the row is still the collector's.
+    [(name, is_deleted)] = public_ch.native.execute(
+        "SELECT argMax(name, _version), argMax(is_deleted, _version) FROM traces"
+        " WHERE id = %(id)s",
+        {"id": trace_id},
+    )
+    assert (name, is_deleted) == ("collector trace", 0)
+
+    assert _tag(auth_client, trace_id, []).status_code == 200
+    assert _list_tags(public_ch, project_id, [trace_id]) == {trace_id: []}
+
+
+def test_the_drawer_keeps_the_ingested_tags_of_a_trace_nobody_tagged(
+    public_ch, no_saved_tags
+):
+    project_id = str(uuid4())
+    trace_id = _seed_trace(public_ch, project_id)
+    assert _detail(public_ch, project_id, trace_id)["trace"]["tags"] == ["ingested"]
+
+
+def test_a_collector_trace_out_of_reach_is_not_found(
+    public_ch, no_saved_tags, auth_client, observe_project
+):
+    foreign_project = str(uuid4())
+    foreign = _seed_trace(public_ch, foreign_project, ingested=["old"])
+    # Deleted here, while its ClickHouse copy still reads as live.
+    deleted = Trace.objects.create(project=observe_project, name="gone")
+    Trace.objects.filter(pk=deleted.pk).update(deleted=True)
+
+    for trace_id in (foreign, str(deleted.id), str(uuid4())):
+        response = _tag(auth_client, trace_id, ["vip"])
+        assert response.status_code == 400
+        assert "Trace not found" in str(response.json())
+    assert _list_tags(public_ch, foreign_project, [foreign]) == {foreign: ["old"]}
+
+
+def test_a_tag_that_was_not_stored_is_an_error(
+    public_ch, no_saved_tags, auth_client, observe_project, monkeypatch
+):
+    trace_id = _seed_trace(public_ch, str(observe_project.id))
+
+    class Refusing:
+        def insert(self, *args, **kwargs):
+            raise RuntimeError("ClickHouse is read-only")
+
+    monkeypatch.setattr(trace_writer, "_get_client", lambda: Refusing())
+    assert _tag(auth_client, trace_id, ["vip"]).status_code == 500
 
 
 REC_URL = "https://recordings.example.com/call-1/audio.wav"

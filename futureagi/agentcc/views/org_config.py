@@ -42,9 +42,11 @@ from agentcc.serializers.org_config import (
     InvalidKeyPolicy,
     MissingEvalId,
     futureagi_checks,
+    ip_acl_error,
     mcp_server_id_error,
     prepare_guardrail_eval_ids,
     prepare_inline_policy_eval_ids,
+    privacy_patterns_error,
     validate_inline_key_policies,
 )
 from agentcc.services.config_push import (
@@ -72,11 +74,13 @@ from agentcc.services.guardrail_sync import (
 from agentcc.services.managed_connector_catalog import (
     mcp_managed_servers_write_error,
 )
+from agentcc.services.mcp_console_save import prepared_mcp
 from agentcc.services.org_config_secrets import (
     MASKED_SECTIONS,
     credentials_changed,
     mask_mcp_diff_pair,
     mask_org_config_secrets,
+    refuse_ciphertext,
     refuse_control_characters,
     restore_mcp_secrets,
     restore_org_config_secrets,
@@ -279,6 +283,7 @@ class AgentccOrgConfigViewSet(
             # Checked as sent, before stored credentials are put back in.
             for section in MASKED_SECTIONS:
                 refuse_control_characters(section, data.get(section))
+                refuse_ciphertext(section, data.get(section))
 
             # Route guardrail credentials through AgentccGuardrailPolicy for encryption.
             # Keep only the policy links the active config already holds.
@@ -367,6 +372,7 @@ class AgentccOrgConfigViewSet(
                     allow_unchanged_saved=True,
                 ):
                     raise SettingsRefused(reason)
+                mcp = prepared_mcp(mcp, saved_mcp)
                 # Likewise for the A2A, cache, alerting and audit sections: a
                 # placeholder sent back keeps the active version's value. One
                 # with nothing stored, or whose address changes, raises, and
@@ -660,6 +666,18 @@ class AgentccOrgConfigViewSet(
             # Nor with a remediation the gateway does not support, which would
             # detect matches without redacting them.
             reason = reason or guardrails_remediation_error(instance.guardrails or {})
+            # Nor with a redaction pattern the gateway cannot run, which would
+            # redact all logged content.
+            reason = reason or privacy_patterns_error(
+                instance.privacy,
+                remedy="Activate another version, or save a corrected pattern.",
+            )
+            # Nor with an IP list entry the gateway cannot use: an allow list of
+            # only such entries blocks every call.
+            reason = reason or ip_acl_error(
+                instance.ip_acl,
+                remedy="Activate another version, or save a corrected list.",
+            )
             if reason:
                 return self._gm.bad_request(reason)
             # The key-policy rules a save applies: an older version can hold an

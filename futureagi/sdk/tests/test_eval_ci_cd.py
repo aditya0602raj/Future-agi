@@ -5,7 +5,9 @@ Tests for SDK CI/CD evaluation endpoints that allow running evaluations via pipe
 Note: These endpoints use APIKeyAuthentication which accepts both JWT and API key auth.
 """
 
+from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 from rest_framework import status
@@ -292,6 +294,35 @@ class TestCICDEvaluationsPostAPI:
             format="json",
         )
         assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_create_evaluation_run_accepts_inline_media_over_the_upload_limit(
+        self, auth_client, observe_project, eval_template, settings
+    ):
+        """Inline base64 media may exceed Django's default 10 MiB body limit."""
+        settings.DATA_UPLOAD_MAX_MEMORY_SIZE = 10 * 1024 * 1024
+        media = "data:audio/wav;base64," + "A" * (11 * 1024 * 1024)
+        run = SimpleNamespace(id=uuid4(), project=observe_project, version="v1.0.0")
+
+        with patch(
+            "sdk.views.eval_ci_cd.create_evaluation_run", return_value=run
+        ) as create:
+            response = auth_client.post(
+                "/sdk/api/v1/evaluate-pipeline/",
+                {
+                    "project_name": observe_project.name,
+                    "version": "v1.0.0",
+                    "eval_data": [
+                        {
+                            "eval_template": eval_template.name,
+                            "inputs": {"input": [media], "output": ["ok"]},
+                        }
+                    ],
+                },
+                format="json",
+            )
+
+        assert response.status_code == status.HTTP_200_OK
+        create.assert_called_once()
 
 
 @pytest.mark.integration
@@ -1671,7 +1702,10 @@ class TestCICDEvaluationsWorkspaceScope:
             inputs={"text": ["sample"]},
         )
         assert blue_resp.status_code == status.HTTP_400_BAD_REQUEST, blue_resp.content
-        assert "eval_data.0.eval_template" in blue_resp.json()["errors"]
+        assert blue_resp.json()["errors"]["eval_data.0.eval_template"] == [
+            "Evaluation template with name 'quality-check' not found. A run can use "
+            "the evaluators of its project's workspace and the built-in ones."
+        ]
         assert not EvaluationRun.no_workspace_objects.filter(
             project=cicd_workspaces["blue_project"]
         ).exists()
@@ -1908,6 +1942,62 @@ class TestCICDEvaluationsWorkspaceScope:
         assert not EvaluationRun.no_workspace_objects.filter(
             project=cicd_workspaces["red_project"]
         ).exists()
+
+    @staticmethod
+    def _read_runs(key, project_name, versions):
+        from accounts.tests.legacy_org_helpers import key_headers
+        from tfc.middleware.workspace_context import clear_workspace_context
+
+        clear_workspace_context()
+        try:
+            return APIClient().get(
+                CICD_PIPELINE_URL,
+                {"project_name": project_name, "versions": versions},
+                **key_headers(key),
+            )
+        finally:
+            clear_workspace_context()
+
+    @pytest.mark.parametrize("own_project_too", [False, True])
+    def test_run_on_a_project_without_a_workspace_can_be_read_back(
+        self, own_project_too, cicd_workspaces
+    ):
+        """A run the default workspace may start, it may also read; its own
+        project of the same name is the one both use."""
+        from tracer.models.eval_ci_cd import EvaluationRun
+
+        org = cicd_workspaces["org"]
+        older = _create_observe_project("older-observe", org, None)
+        assert older.workspace_id is None
+        own = (
+            _create_observe_project("older-observe", org, cicd_workspaces["ws_default"])
+            if own_project_too
+            else None
+        )
+        template = _create_cicd_template(
+            "older-global", None, None, eval_id=991020, owner="system"
+        )
+
+        posted = _post_cicd_pipeline(
+            cicd_workspaces["default_key"],
+            project_name="older-observe",
+            version="v1",
+            eval_template=template.name,
+            inputs={"text": ["sample"]},
+        )
+        assert posted.status_code == status.HTTP_200_OK, posted.content
+        run = EvaluationRun.no_workspace_objects.get(version="v1", organization=org)
+        assert run.project_id == (own or older).pk
+
+        read = self._read_runs(cicd_workspaces["default_key"], "older-observe", "v1")
+        assert read.status_code == status.HTTP_200_OK, read.content
+        # Its evaluations have not answered yet; the run itself is found.
+        assert read.json()["result"]["status"] == "processing"
+
+        unknown = self._read_runs(cicd_workspaces["default_key"], "older-observe", "v2")
+        assert unknown.status_code == status.HTTP_404_NOT_FOUND
+        other = self._read_runs(cicd_workspaces["red_key"], "older-observe", "v1")
+        assert other.status_code == status.HTTP_404_NOT_FOUND
 
     def test_creation_uses_validated_template_without_second_name_lookup(
         self, cicd_workspaces

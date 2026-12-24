@@ -36,21 +36,36 @@ func (w *Worker) claim(ctx context.Context, org string) (Job, bool, error) {
 	err := w.Service.Update(ctx, org, func(state *State) error {
 		claimed, found = Job{}, false
 		now := w.Service.now()
+		ended := state.endQuickAttempts(now)
 		ids := []string{}
 		for id, j := range state.Jobs {
+			if r, ok := state.Subscriptions[j.SubscriptionID]; ok && !r.DTO.Enabled && now.Before(j.Deadline) {
+				continue // It waits until the trigger is switched on again.
+			}
 			if !j.DueAt.After(now) && (j.Lease == "" || !now.Before(j.LeaseUntil)) {
 				ids = append(ids, id)
 			}
 		}
 		if len(ids) == 0 {
+			if ended {
+				return nil
+			}
 			return unchanged
 		}
 		sort.Slice(ids, func(i, j int) bool {
 			a, b := state.Jobs[ids[i]], state.Jobs[ids[j]]
-			if a.DueAt.Equal(b.DueAt) {
-				return ids[i] < ids[j]
+			// A new event does not queue behind those that wait for a receiver
+			// which may still be away.
+			if a.waits() != b.waits() {
+				return b.waits()
 			}
-			return a.DueAt.Before(b.DueAt)
+			if !a.DueAt.Equal(b.DueAt) {
+				return a.DueAt.Before(b.DueAt)
+			}
+			if !a.StartedAt.Equal(b.StartedAt) {
+				return a.StartedAt.Before(b.StartedAt)
+			}
+			return ids[i] < ids[j]
 		})
 		claimed = state.Jobs[ids[0]]
 		if claimed.Org != org || claimed.ID != ids[0] {
@@ -58,6 +73,10 @@ func (w *Worker) claim(ctx context.Context, org string) (Job, bool, error) {
 		}
 		claimed.Lease, claimed.LeaseUntil = rand.Text(), now.Add(20*time.Second)
 		claimed.Attempts++
+		if due, ok := claimed.next(now); ok && claimed.waits() {
+			// A worker that dies in this attempt has used up its slot.
+			claimed.DueAt = due
+		}
 		state.Jobs[claimed.ID] = claimed
 		found = true
 		return nil
@@ -72,7 +91,11 @@ func (w *Worker) current(ctx context.Context, job Job) (SubscriptionRecord, erro
 			return &Error{409, "lease_lost"}
 		}
 		r, ok := state.Subscriptions[job.SubscriptionID]
-		if !ok || !r.DTO.Enabled || r.Version != job.Version || r.Scope.Org != job.Org || r.Scope.Agent != job.Agent {
+		if ok && !r.DTO.Enabled {
+			return &Error{409, "trigger_paused"}
+		}
+		// The version of the stored job: Patch may have moved it on since the claim.
+		if !ok || r.Version != j.Version || r.Scope.Org != job.Org || r.Scope.Agent != job.Agent {
 			return &Error{409, "binding_revoked"}
 		}
 		record = r
@@ -98,6 +121,10 @@ func (w *Worker) attempt(ctx context.Context, job Job) (AttemptResult, bool) {
 	}
 	if _, eventErr := subscriptionFilter(nil, events, r.DTO.Event); eventErr != nil || !sameDeliveryBinding(r.Binding, b) {
 		return AttemptResult{Code: "binding_revoked"}, true
+	}
+	job, err = w.Service.sealedBody(ctx, job)
+	if err != nil {
+		return AttemptResult{Retry: true, Code: "delivery_unavailable"}, false
 	}
 	body, err := w.Service.OpenJob(job)
 	if err != nil {
@@ -147,7 +174,7 @@ func (w *Worker) Step(ctx context.Context, org string) (bool, error) {
 	result := AttemptResult{Code: "delivery_expired"}
 	rejected := false
 	remaining := job.Deadline.Sub(w.Service.now())
-	if remaining > 0 && job.Attempts <= 4 {
+	if remaining > 0 && job.Attempts <= maxAttempts {
 		if remaining > 10*time.Second {
 			remaining = 10 * time.Second
 		}
@@ -159,18 +186,11 @@ func (w *Worker) Step(ctx context.Context, org string) (bool, error) {
 	if ctx.Err() != nil {
 		return true, ctx.Err()
 	}
-	if result.Retry {
-		if due, ok := NextAttempt(job.StartedAt, job.Attempts, w.Service.now()); ok && due.Before(job.Deadline) {
-			err = w.Service.Update(ctx, org, func(state *State) error {
-				j, ok := state.Jobs[job.ID]
-				if !ok || j.Lease != job.Lease || !w.Service.now().Before(j.LeaseUntil) {
-					return &Error{409, "lease_lost"}
-				}
-				j.DueAt, j.Lease, j.LeaseUntil = due, "", time.Time{}
-				state.Jobs[j.ID] = j
-				return nil
-			})
-			return true, err
+	if result.Retry && !(result.Soon && job.waits()) {
+		if due, ok := job.next(w.Service.now()); ok {
+			if err := w.Service.wait(ctx, job, due, result.Code); !errors.Is(err, noPlace) {
+				return true, err
+			}
 		}
 	}
 	receipt := Delivery{Status: "failed", Error: result.Code}
@@ -302,7 +322,7 @@ func (s *Service) Test(ctx context.Context, scope Scope, id string) (string, err
 	if err != nil {
 		return "", unavailable
 	}
-	sealed, err := s.Codec.Seal(triggerStatePurpose, raw, 3*time.Minute)
+	sealed, err := s.Codec.Seal(triggerStatePurpose, raw, testDeliveryWindow+sealGrace)
 	if err != nil {
 		return "", unavailable
 	}
@@ -314,7 +334,7 @@ func (s *Service) Test(ctx context.Context, scope Scope, id string) (string, err
 		if !current.DTO.Enabled || current.Version != r.Version {
 			return &Error{409, "trigger_conflict"}
 		}
-		state.Jobs[jobID] = Job{ID: jobID, SubscriptionID: id, Org: scope.Org, Agent: scope.Agent, Version: r.Version, Sealed: sealed, StartedAt: at, DueAt: at, Deadline: at.Add(120 * time.Second)}
+		state.Jobs[jobID] = Job{ID: jobID, SubscriptionID: id, Org: scope.Org, Agent: scope.Agent, Version: r.Version, Sealed: sealed, StartedAt: at, DueAt: at, Deadline: at.Add(testDeliveryWindow)}
 		return nil
 	})
 	if err != nil {

@@ -938,6 +938,23 @@ Proof: `test_a_call_is_a_block_only_when_a_guardrail_blocked_it`.
 rate goes up and the guardrail blocks go down. Errors can go up by the calls
 refused for those other reasons. **What to do:** nothing.
 
+### The MCP pages say whether each server works
+
+- Gateway > Connectors & MCP > MCP servers & bundles shows each server as
+  Healthy or Unhealthy, with its number of tools and the last error, as the
+  gateway reports it. Before, every server read "Configured", also one that
+  could not be reached.
+- A server that the gateway has not called yet, or that waits for a person's own
+  sign-in, still reads "Configured".
+- `GET /agentcc/gateways/{id}/mcp-status/` returns `healthy`, `tool_count`,
+  `last_error` and `last_refreshed_at` with each server, and the totals of
+  tools, resources and prompts. They were always 0.
+
+Proof: `test_mcp_server_health.py`.
+
+**Who notices:** everybody who opens these pages. **What to do:** look at a
+server that now reads Unhealthy: its error is shown with it.
+
 ### Alert rules count the requests that the gateway refuses before routing
 
 - A request that the gateway refused while it chose the provider was in the

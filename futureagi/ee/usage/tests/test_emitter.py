@@ -33,6 +33,19 @@ def _usage_events_on(settings):
     settings.USAGE_EVENTS_ENABLED = True
 
 
+@pytest.fixture(autouse=True)
+def _own_unsent_usage(monkeypatch):
+    """An event one test could not send does not arrive in the stream of the next."""
+    from ee.usage.services import emitter
+    from ee.usage.services.unsent_usage import UnsentUsage
+
+    unsent = UnsentUsage()
+    monkeypatch.setattr(emitter, "_unsent", unsent)
+    yield
+    unsent._waiting.clear()
+    unsent.close()
+
+
 @skip_no_redis
 class TestEmitter:
     def setup_method(self):

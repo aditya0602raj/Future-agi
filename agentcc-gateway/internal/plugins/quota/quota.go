@@ -16,10 +16,7 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const (
-	defaultFreeGatewayLimit = 100000
-	redisCmdTimeout         = 200 * time.Millisecond
-)
+const redisCmdTimeout = 200 * time.Millisecond
 
 type RedisClient interface {
 	Get(ctx context.Context, key string) *redis.StringCmd
@@ -36,6 +33,14 @@ func New(rdb RedisClient, enabled bool) *Plugin {
 }
 
 func (p *Plugin) Name() string { return "quota" }
+
+// Check reads the Redis as a request does: nil when it answers.
+func (p *Plugin) Check(ctx context.Context) error {
+	if err := p.rdb.Get(ctx, "quota:check").Err(); err != nil && err != redis.Nil {
+		return err
+	}
+	return nil
+}
 
 // Priority 33: after auth (20), whose org it reads, and RBAC (30); before the
 // guardrails (34), the response cache (35) and the budget (40). An org the
@@ -74,6 +79,13 @@ func (p *Plugin) ProcessRequest(_ context.Context, rc *models.RequestContext) pi
 	pauseCmd := pipe.Get(ctx, pauseKey)
 	totalSpendPauseCmd := pipe.Get(ctx, totalSpendPauseKey)
 	_, err := pipe.Exec(ctx)
+	// Exec returns the first error only, which is redis.Nil for a missing key,
+	// and hides a connection that broke after it.
+	for _, cmd := range []*redis.StringCmd{pauseCmd, totalSpendPauseCmd} {
+		if (err == nil || err == redis.Nil) && cmd.Err() != nil {
+			err = cmd.Err()
+		}
+	}
 	if err != nil && err != redis.Nil {
 		slog.Warn("quota redis pipeline error, failing closed", "error", err, "org_id", orgID)
 		return pipeline.ResultError(&models.APIError{
@@ -102,28 +114,19 @@ func (p *Plugin) ProcessRequest(_ context.Context, rc *models.RequestContext) pi
 		}).MarkLimitRefusal())
 	}
 
-	limit := int64(defaultFreeGatewayLimit)
-	if quotaVal, err := quotaCmd.Result(); err == nil {
-		if f, parseErr := strconv.ParseFloat(strings.TrimSpace(quotaVal), 64); parseErr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			parsed := int64(f)
-			if parsed < 0 {
-				return pipeline.ResultContinue()
-			}
-			limit = parsed
-		}
+	// No published limit means no limit. The billing service publishes one with
+	// every usage it counts and lets it expire while an organization is idle, so
+	// a guess here refused paying organizations on their first calls after that.
+	limit, published := readNumber(quotaCmd)
+	if !published || limit < 0 {
+		return pipeline.ResultContinue()
 	}
 
-	var current int64
 	// Prefer the lifetime counter over the monthly key when EE has written it,
 	// so a Developer org's allowance does not reset at the month boundary.
-	if lifetimeVal, err := lifetimeCmd.Result(); err == nil && strings.TrimSpace(lifetimeVal) != "" {
-		if f, parseErr := strconv.ParseFloat(strings.TrimSpace(lifetimeVal), 64); parseErr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			current = int64(f)
-		}
-	} else if usageVal, err := usageCmd.Result(); err == nil {
-		if f, parseErr := strconv.ParseFloat(strings.TrimSpace(usageVal), 64); parseErr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
-			current = int64(f)
-		}
+	current, counted := readNumber(lifetimeCmd)
+	if !counted {
+		current, _ = readNumber(usageCmd)
 	}
 
 	if current >= limit {
@@ -136,6 +139,15 @@ func (p *Plugin) ProcessRequest(_ context.Context, rc *models.RequestContext) pi
 	}
 
 	return pipeline.ResultContinue()
+}
+
+// readNumber is the whole number a key holds, false when it holds none.
+func readNumber(cmd *redis.StringCmd) (int64, bool) {
+	f, err := strconv.ParseFloat(strings.TrimSpace(cmd.Val()), 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0, false
+	}
+	return int64(f), true
 }
 
 func (p *Plugin) ProcessResponse(_ context.Context, _ *models.RequestContext) pipeline.PluginResult {

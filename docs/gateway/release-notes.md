@@ -308,6 +308,54 @@ flow `GW-E2E-073`.
 **What to do:** after the message, open the settings again and make the change
 again.
 
+### A model timeout covers the model named with its provider
+
+- A timeout saved for `gpt-4o` (Fallbacks or Org config > Routing, or
+  `routing.model_timeouts` in `config.yaml`) now also applies to a request for
+  `openai/gpt-4o`. Before, only the exact name counted, and the ids the console
+  shows carry the provider.
+- A timeout saved for the id that a request names wins, longer or shorter. Before,
+  a shorter one of the plain name still ended a chat call or a fallback.
+- `deepseek/deepseek-r1` on OpenRouter is a name of its own. The first part counts
+  as a provider only when that provider serves the call.
+- The shortest limit still ends a call: the provider's own timeout and
+  `server.max_request_timeout` stand above a model timeout. Both pages now name
+  the shorter one, and do not add a time the gateway cannot read, such as `60`.
+
+Proof: `TestModelTimeoutCoversTheModelNamedWithItsProvider`,
+`TestAttemptRunsToTheTimeoutOfTheModelItWasAskedFor`,
+`TestChatCompletion_OrgModelTimeoutApplies`
+
+**Who notices:** an organization that set a timeout under a model's plain name
+and calls it as `provider/model`: a longer one now gives the call its time, and
+a shorter one ends it sooner, with its retries and a stream that is still
+running. **What to do:** nothing, or save another timeout for the whole id.
+
+### A fallback chain covers the model named with its provider
+
+- A chain saved for `gpt-4o` (Fallbacks, or `routing.model_fallbacks` in
+  `config.yaml`) now also runs for a request for `openai/gpt-4o`. Before, only
+  the exact name counted. The Fallbacks page offers the plain names and the
+  model pages show the ids with the provider, so such a request got the
+  provider's error and no other model was tried.
+- A chain saved for the whole id still wins. `deepseek/deepseek-r1` on OpenRouter
+  is a name of its own, as for model timeouts above.
+- `POST /v1/messages` under the whole id keeps going to an Anthropic provider as
+  written when the request holds what only that provider can read, such as a
+  cached system prompt, thinking or a beta header. Such a request has no fallback,
+  as before.
+- The models a chain may reach do not change: the key's models, providers,
+  groups and budgets are checked on every one of them, as before.
+
+Proof: `TestFallbackChainCoversTheModelNamedWithItsProvider`,
+`TestModelFallbackServesTheModelNamedWithItsProvider`,
+`TestMessagesUnderTheFullIDKeepWhatOnlyPassThroughCarries`
+
+**Who notices:** an organization with a chain that calls the model as
+`provider/model`: when that provider fails, the next model answers and its
+price applies. **What to do:** nothing. To send a chat request without a
+fallback, add the header `x-agentcc-config: {"fallback": {"enabled": false}}`.
+
 ### Failover and fallback models follow the provider's own status
 
 - With no status list set, a request now also moves to the next provider or
@@ -990,8 +1038,9 @@ schedules.
 ### Try it and the guardrail test wait for a slow model
 
 - Try it (Models, a model, Try it) no longer stops an answer 90 seconds after
-  its start. It goes on for as long as text arrives, and stops after 5 minutes
-  without any.
+  its start. The gateway's own limits still end one: by default 60 seconds
+  without a word, and 5 minutes for the whole answer (see "A stream is not cut
+  while the model is still writing").
 - When an answer is cut, the text that has arrived stays on the page below the
   reason. Until now the reason replaced it.
 - A model's thinking is shown above its answer, folded. While a model thinks or

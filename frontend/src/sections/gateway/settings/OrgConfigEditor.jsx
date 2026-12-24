@@ -762,6 +762,7 @@ const ScopedOrgConfigEditor = ({
               routing={draft.routing}
               onChange={(routing) => setDraft((d) => ({ ...d, routing }))}
               managedOffered={managedOffered}
+              gatewayConfig={gatewayConfigQuery?.data}
             />
           )}
           {shownTab === "cache" && (

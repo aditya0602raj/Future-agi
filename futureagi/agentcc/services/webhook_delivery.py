@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import math
 import re
 import time
 from collections import Counter, deque
@@ -18,6 +19,7 @@ from urllib.parse import urljoin
 
 import requests as http_requests
 import structlog
+from django.core.cache import cache
 from django.db import close_old_connections, connection
 from django.db.models import F, Q, Window
 from django.db.models.functions import Random, RowNumber
@@ -67,10 +69,20 @@ RUN_SEND_SECONDS = 90
 # are for one organization, so its slow receivers leave room for the others.
 MAX_OPEN_POSTS = 12
 MAX_OPEN_POSTS_PER_ORG = 4
-# At most this many of the 12 are for webhooks whose last answer did not come in
-# time. Each of those takes its place for up to TOTAL_POST_SECONDS, in every run,
-# so many of them would leave no place for the others.
-MAX_OPEN_POSTS_TO_SILENT = 6
+# A POST that fails after at least this long is a slow failure: it held its place
+# for up to TOTAL_POST_SECONDS and brought nothing.
+SLOW_POST_SECONDS = 5
+# The most POSTs that are open to the webhooks with this many slow failures in a
+# row or more, and to those of one organization. So URLs that never answer leave
+# room for one that fails now and then, and both leave room for the others.
+SLOW_LIMITS = (
+    # in a row, open, open for one organization
+    (1, 9, 3),
+    (5, 6, 2),
+)
+# The slow failures of a webhook that gets no event for this long are forgotten.
+# They are only kept in the cache: without it a run knows those it saw itself.
+SLOW_FOR_SECONDS = 24 * 60 * 60
 # While a POST is open, the run looks for newly due events this often: the next
 # scheduled run only starts when this one has ended.
 LOOK_AGAIN_SECONDS = 5
@@ -81,8 +93,6 @@ MAX_EVENTS_PER_LOOK_AND_WEBHOOK = 20
 # After an error a run tries this long to store the answers it has.
 STORE_AGAIN_SECONDS = 10
 
-REQUEST_TIMEOUT_ERROR = "webhook_request_timeout"
-
 
 def fixed_webhook_error(exc: Exception) -> str:
     """Map a webhook delivery or validation exception to a fixed error code.
@@ -91,7 +101,7 @@ def fixed_webhook_error(exc: Exception) -> str:
     string, credentials, or upstream response details.
     """
     if isinstance(exc, (http_requests.Timeout, TimeoutError)):
-        return REQUEST_TIMEOUT_ERROR
+        return "webhook_request_timeout"
     if isinstance(exc, http_requests.exceptions.SSLError):
         return "webhook_tls_error"
     if isinstance(exc, http_requests.TooManyRedirects):
@@ -261,6 +271,16 @@ def _post(url, body, headers):
         http.close()
 
 
+def _timed_post(url, body, headers):
+    """What _post returned or raised, and the seconds it took."""
+    started = time.monotonic()
+    try:
+        answer = _post(url, body, headers)
+    except Exception as exc:  # noqa: BLE001 - the run's own thread looks at it
+        answer = exc
+    return answer, time.monotonic() - started
+
+
 def _failed_attempt(event, error, backoff):
     """Count a failed attempt: due again after ``backoff``, or given up."""
     event.attempts += 1
@@ -317,6 +337,61 @@ def _backoff(event):
     return timedelta(seconds=30 * 2**event.attempts)
 
 
+def _slow_key(webhook_id):
+    return f"agentcc_webhook_slow_failures:{webhook_id}"
+
+
+class _SlowFailures:
+    """How many of each webhook's last POSTs in a row were slow failures. An
+    accepted event or a fast failure ends the row.
+
+    The runs share them in the cache. They only decide who goes first: after an
+    error of the cache a run goes on with those it saw, and asks no more."""
+
+    def __init__(self):
+        self._in_a_row: Counter = Counter()
+        self._changed: set[Any] = set()
+        self._cache_is_away = False
+
+    def of(self, webhook_id):
+        return self._in_a_row[webhook_id]
+
+    def count(self, webhook_id, slow_failure):
+        if slow_failure:
+            self._in_a_row[webhook_id] += 1
+        elif self._in_a_row[webhook_id]:
+            self._in_a_row[webhook_id] = 0
+        else:
+            return
+        self._changed.add(webhook_id)
+
+    def read(self, webhook_ids):
+        keys = {pk: _slow_key(pk) for pk in webhook_ids}
+        kept = self._ask("get_many", keys.values())
+        if kept is not None:
+            for pk, key in keys.items():
+                self._in_a_row[pk] = kept.get(key, 0)
+
+    def keep(self):
+        in_a_row = {_slow_key(pk): self._in_a_row[pk] for pk in self._changed}
+        self._changed.clear()
+        slow = {key: count for key, count in in_a_row.items() if count}
+        if slow:
+            self._ask("set_many", slow, SLOW_FOR_SECONDS)
+        if len(slow) < len(in_a_row):
+            self._ask("delete_many", in_a_row.keys() - slow.keys())
+
+    def _ask(self, call, *args):
+        if self._cache_is_away:
+            return None
+        try:
+            return getattr(cache, call)(*args)
+        except Exception as exc:  # noqa: BLE001 - it only decides who goes first
+            self._cache_is_away = True
+            logger.warning("webhook_slow_failures_unavailable", error=str(exc))
+            return None
+
+
 class _Senders:
     """Posts the due events of one ``deliver_webhook_events`` call side by side.
 
@@ -337,13 +412,14 @@ class _Senders:
         # How many events of each webhook this call has claimed.
         self._claimed: Counter = Counter()
         self._open: dict[Future, tuple[AgentccWebhookEvent, Any]] = {}
-        # The attempts that ended and are not stored yet.
+        # The attempts that ended and are not stored yet, and after an error
+        # those that could not be stored.
         self._ended: deque[tuple[AgentccWebhookEvent, Any]] = deque()
+        self._not_stored: deque[tuple[AgentccWebhookEvent, Any]] = deque()
         # Webhooks whose URL did not answer, did not resolve or was refused in
         # this call: their other events wait for the next one.
         self._unreachable: set[Any] = set()
-        # Webhooks with an event that waits because no answer came in time.
-        self._silent: set[Any] = set()
+        self._slow_failures = _SlowFailures()
         self.delivered = 0
         self.failed = 0
 
@@ -380,13 +456,8 @@ class _Senders:
                 self._read(due.filter(webhook_id__in=sent_all))
         if look_at_all or not (self._open or self._waiting):
             self._looked_at = now
-            self._silent = set(
-                _pending_events()
-                .filter(last_error=REQUEST_TIMEOUT_ERROR)
-                .values_list("webhook_id", flat=True)
-                .distinct()
-            )
             self._read(due.exclude(webhook_id__in=self._busy()))
+            self._slow_failures.read(self._waiting)
         return bool(self._waiting)
 
     def _read(self, due):
@@ -416,12 +487,22 @@ class _Senders:
     def _may_open(self, webhook_id):
         org_id = self._waiting[webhook_id][0].organization_id
         open_events = [event for event, _ in self._open.values()]
-        of_org = sum(event.organization_id == org_id for event in open_events)
-        silent = sum(event.webhook_id in self._silent for event in open_events)
-        return (
-            of_org < MAX_OPEN_POSTS_PER_ORG
-            and (webhook_id not in self._silent or silent < MAX_OPEN_POSTS_TO_SILENT)
-            and all(event.webhook_id != webhook_id for event in open_events)
+        if any(event.webhook_id == webhook_id for event in open_events):
+            return False
+        of_org = [event for event in open_events if event.organization_id == org_id]
+        if len(of_org) >= MAX_OPEN_POSTS_PER_ORG:
+            return False
+        in_a_row = self._slow_failures.of(webhook_id)
+        return all(
+            self._slow_among(open_events, at_least) < limit
+            and self._slow_among(of_org, at_least) < limit_of_org
+            for at_least, limit, limit_of_org in SLOW_LIMITS
+            if in_a_row >= at_least
+        )
+
+    def _slow_among(self, events, at_least):
+        return sum(
+            self._slow_failures.of(event.webhook_id) >= at_least for event in events
         )
 
     def _open_post(self, event):
@@ -445,7 +526,8 @@ class _Senders:
             return False
         # The pool takes nothing more once the process stops: the error ends the
         # run, and the event is due again when its claim ends.
-        self._open[self._pool.submit(_post, webhook.url, body, headers)] = event, lease
+        post = self._pool.submit(_timed_post, webhook.url, body, headers)
+        self._open[post] = event, lease
         return True
 
     def _failed_with(self, event, exc):
@@ -463,14 +545,22 @@ class _Senders:
         while self._ended:
             self._store(*self._ended[0])
             self._ended.popleft()
+        self._slow_failures.keep()
 
     def _end(self, post):
         event, lease = self._open.pop(post)
+        answer, seconds = post.result()
         try:
-            _answered_with(event, post.result())
+            if isinstance(answer, Exception):
+                raise answer
+            _answered_with(event, answer)
         except Exception as exc:  # noqa: BLE001 - one event never ends the run
             self._failed_with(event, exc)
         self._ended.append((event, lease))
+        failed = event.status != AgentccWebhookEvent.DELIVERED
+        self._slow_failures.count(
+            event.webhook_id, failed and seconds >= SLOW_POST_SECONDS
+        )
 
     def _store(self, event, lease):
         _record_attempt(event, lease)
@@ -487,28 +577,34 @@ class _Senders:
             # The first error is the one that is passed on.
             with suppress(BaseException):
                 self._end(post)
-            self._store_what_can_be_stored()
+            self._store_what_can_be_stored(time.monotonic() + 1)
         give_up = time.monotonic() + STORE_AGAIN_SECONDS
-        while self._ended and time.monotonic() < give_up:
+        while self._not_stored and time.monotonic() < give_up:
             time.sleep(1)
-            self._store_what_can_be_stored()
-        for event, _ in self._ended:
+            self._store_what_can_be_stored(give_up)
+        for event, _ in self._not_stored:
             logger.error("webhook_event_result_not_stored", event_id=str(event.id))
 
-    def _store_what_can_be_stored(self):
-        """Store the results in turn, up to one that cannot be stored: it is
-        the last one the next time, so it holds back no other."""
+    def _store_what_can_be_stored(self, until=math.inf):
+        """Try once to store each answer, those that were refused before last.
+        Past ``until`` the others wait for the next time."""
+        self._ended.extend(self._not_stored)
+        self._not_stored.clear()
         while self._ended:
+            event, lease = self._ended.popleft()
             try:
                 # The error may have been the end of the database connection.
                 if not connection.in_atomic_block:
                     close_old_connections()
-                self._store(*self._ended[0])
+                self._store(event, lease)
             except Exception as exc:  # noqa: BLE001 - the first error is passed on
-                logger.warning("webhook_event_result_waits", error=str(exc))
-                self._ended.rotate(-1)
-                return
-            self._ended.popleft()
+                logger.warning(
+                    "webhook_event_result_waits", event_id=str(event.id), error=str(exc)
+                )
+                self._not_stored.append((event, lease))
+            if time.monotonic() >= until:
+                self._not_stored.extendleft(reversed(self._ended))
+                self._ended.clear()
 
 
 def deliver_webhook_events(event_ids=None, org_id=None, limit=100, max_seconds=None):
@@ -573,7 +669,7 @@ WEBHOOK_TLS_FAILED = "Could not make a secure (TLS) connection to the webhook UR
 # The words for each code that fixed_webhook_error saves; every other code of
 # it reads as WEBHOOK_FAILED.
 _CODE_MESSAGES = {
-    REQUEST_TIMEOUT_ERROR: WEBHOOK_TIMEOUT,
+    "webhook_request_timeout": WEBHOOK_TIMEOUT,
     "webhook_connection_error": WEBHOOK_UNREACHABLE,
     "webhook_tls_error": WEBHOOK_TLS_FAILED,
     "webhook_too_many_redirects": WEBHOOK_REDIRECTED,

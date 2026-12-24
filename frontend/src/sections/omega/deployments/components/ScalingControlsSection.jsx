@@ -22,6 +22,7 @@ import {
   replicaCapOf,
   scalingProblems,
 } from "../lib/scalingTracing";
+import { noWayBack } from "../lib/lowerMaximum";
 
 function Card({ testId, children }) {
   return (
@@ -122,6 +123,9 @@ export default function ScalingControlsSection({
       existingMaxReplicas: grandfatheredMaxReplicas,
     });
   const isScaleToZero = (current.minReplicas ?? scaling.minReplicas) === 0;
+  const maximum = current.maxReplicas ?? scaling.maxReplicas;
+  const lowered = maximum >= 1 && maximum < grandfatheredMaxReplicas;
+  const closed = noWayBack(replicaCap, grandfatheredMaxReplicas);
 
   const update = (patch) => {
     const next = { ...scaling, ...current, ...patch };
@@ -249,6 +253,28 @@ export default function ScalingControlsSection({
           sx={{ "& input": { fontVariantNumeric: "tabular-nums" } }}
         />
       </Box>
+
+      {lowered && (
+        <Typography
+          typography="s3"
+          color="text.secondary"
+          data-testid="scaling-lower-note"
+        >
+          Replicas above {maximum} will be switched off. Conversations and runs
+          stored on them cannot be opened while they are off.
+          {closed ? ` ${closed}.` : ""}
+        </Typography>
+      )}
+      {maximum > 1 && (
+        <Typography
+          typography="s3"
+          color="text.secondary"
+          data-testid="scaling-own-disk-note"
+        >
+          Each replica has its own disk. For notes or files that all replicas
+          must see, use a shared store or set the maximum to 1.
+        </Typography>
+      )}
 
       {scaleMissing && (
         <Typography

@@ -293,6 +293,17 @@ flow `GW-E2E-073`.
 **What to do:** after the message, open the settings again and make the change
 again.
 
+### Two edits of one key at the same time both stay
+
+- When one person changed the IP addresses of a gateway key while another
+  changed its metadata, both got an answer that their edit was saved, and the
+  stored key had only one of them. The key now has both. This happened through
+  the API only: Edit in the dashboard does not send metadata.
+
+Proof: `test_api_key_edits_at_one_moment.py`.
+
+**Who notices:** scripts that change keys. **What to do:** nothing.
+
 ### Failover and fallback models follow the provider's own status
 
 - With no status list set, a request now also moves to the next provider or

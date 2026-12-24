@@ -10,13 +10,19 @@ import Section from "src/components/section";
 import { useGatewayAdmin } from "../hooks/useGatewayAdmin";
 import { useAnalyticsOverview } from "../analytics/hooks/useAnalyticsOverview";
 import { perRequest, val } from "../utils/analyticsHelpers";
-import { costTotal, EMPTY } from "../utils/formatters";
+import {
+  costTotal,
+  EMPTY,
+  formatCost,
+  formatExactCost,
+} from "../utils/formatters";
 import { useOrgConfig, useCreateOrgConfig } from "./hooks/useOrgConfig";
 import OrgConfigEditor from "../../gateway/settings/OrgConfigEditor";
 import { useNavigate } from "react-router-dom";
 import { paths } from "src/routes/paths";
 import GatewayEmptyState from "../components/GatewayEmptyState";
 import GatewayCacheSetupNotice from "../components/GatewayCacheSetupNotice";
+import { CACHE_SCOPE } from "../settings/cacheScope";
 import MetricStrip from "src/components/metric-strip";
 import {
   gatewayCacheEnabled,
@@ -31,6 +37,23 @@ function cacheEnforcementText(gatewayCacheOn) {
   if (gatewayCacheOn === undefined) return "Enforcement unknown";
   if (gatewayCacheOn) return null;
   return "Off on this gateway: saved, not applied (response caching is off on this gateway)";
+}
+
+// An average is not a recorded amount, so it reads as one rounded figure: to
+// the cent, or two digits of a smaller one, never "$0.00" for more than zero.
+// A floor ("at least") rounds down, so that it stays one.
+function roundedAverage(sum, count, isFloor) {
+  const amount = Number(sum) / count;
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const digits =
+    amount >= 0.01 ? 2 : Math.min(20, 1 - Math.floor(Math.log10(amount)));
+  const unit = 10 ** digits;
+  // A hair more, so that 0.29 (28.999999999999996 cents) is 29 cents.
+  const units = amount * unit + 1e-9;
+  const rounded = (isFloor ? Math.floor : Math.round)(units) / unit;
+  return `${isFloor ? "\u2265" : "\u2248"}\u00a0${formatExactCost(
+    rounded.toFixed(digits),
+  )}`;
 }
 
 // Providers > Cache: what the org's cache stores and applies, and the last
@@ -126,10 +149,13 @@ const ActiveCacheStatusView = ({ config, gatewayId }) => {
     if (Number(totalRequests) === 0) cacheHits = 0;
   }
 
-  // Estimate savings: cache hits * avg cost per non-cached request. A request
-  // the gateway found no price for counts 0 in the total, so with some the
-  // estimate is a floor and with all of them it is unknown. The API counts
-  // unpriced requests over the whole week, so the note does too.
+  // Estimate savings: cache hits * avg cost of a request that a model answered.
+  // A request that failed, or that the gateway refused, costs nothing and stands
+  // for no cache hit; the API gives those as a share of all, exact up to 10,000
+  // requests. A request the gateway found no price for counts 0 in the total, so
+  // with some the estimate is a floor and with all of them it is unknown. The API
+  // counts unpriced requests over the whole week, so the note does too. The exact
+  // sum behind the rounded figure stands below it.
   let estSavings = val(overview?.cacheSavings);
   let savingsDivisor = 1;
   // A supplied unknown is authoritative. Only an absent field permits an
@@ -144,18 +170,32 @@ const ActiveCacheStatusView = ({ config, gatewayId }) => {
     Number.isSafeInteger(requests) &&
     requests > 0
   ) {
-    savingsDivisor = requests > hits ? requests - hits : requests;
-    estSavings = multiplyMoneyValues(totalCost, hits);
+    const failed = Math.round(
+      (requests * (Number(val(overview.error_rate)) || 0)) / 100,
+    );
+    savingsDivisor = requests > hits ? requests - hits - failed : requests;
+    // No request was answered by a model: there is no average to go by.
+    estSavings =
+      savingsDivisor > 0 ? multiplyMoneyValues(totalCost, hits) : null;
   }
   const savingsDisplay = costTotal(estSavings, {
     unpriced: overview?.total_cost?.unpriced_requests,
     requests: totalRequests,
     of: "estimate",
   });
-  const showSavingsDivisor =
+  const averaged =
     savingsDivisor > 1 &&
     savingsDisplay.text !== EMPTY &&
-    moneySign(estSavings) !== 0;
+    moneySign(estSavings) !== 0
+      ? roundedAverage(
+          estSavings,
+          savingsDivisor,
+          Number(overview?.total_cost?.unpriced_requests) > 0,
+        )
+      : null;
+  const savingsSum = averaged
+    ? `${hits.toLocaleString()} cache ${hits === 1 ? "hit" : "hits"} \u00d7 ${formatCost(totalCost)} total cost / ${savingsDivisor.toLocaleString()} requests${requests > hits ? " that a model answered" : ""}`
+    : null;
 
   const servedFromCache = Number(cacheHits) > 0;
 
@@ -203,13 +243,18 @@ const ActiveCacheStatusView = ({ config, gatewayId }) => {
             </Button>
           </Stack>
         </Stack>
-        {!overviewFailed && (
+        {/* Nothing while the figures load: they are not known to be 0 yet. */}
+        {overview && (
           <Typography typography="s2" color="text.secondary" mb={1.5}>
             {servedFromCache
               ? `The gateway served ${Number(cacheHits).toLocaleString()} responses from cache in the last 7 days.`
               : "No response was served from cache in the last 7 days."}
           </Typography>
         )}
+        <Typography typography="s2" color="text.secondary" mb={1.5}>
+          {CACHE_SCOPE} Try it streams its answers, so it never shows a cached
+          one.
+        </Typography>
         {!canEdit && (
           <Typography typography="s2" color="text.secondary" mb={1.5}>
             Only an organization owner or admin can change the cache.
@@ -295,13 +340,17 @@ const ActiveCacheStatusView = ({ config, gatewayId }) => {
               label: "Est. savings",
               value: (
                 <Box component="span" title={savingsDisplay.title ?? undefined}>
-                  {savingsDisplay.text}
-                  {showSavingsDivisor ? ` / ${savingsDivisor}` : ""}
+                  {averaged ?? savingsDisplay.text}
                 </Box>
               ),
             },
           ]}
         />
+        {savingsSum && (
+          <Typography typography="s2" color="text.secondary">
+            Est. savings: {savingsSum}.
+          </Typography>
+        )}
       </Stack>
 
       {/* Org Config Editor Dialog — opens to Cache tab */}

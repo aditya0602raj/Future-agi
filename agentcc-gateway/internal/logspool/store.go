@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -131,6 +132,8 @@ func (s *Store) metaOf(b *Batch) meta {
 
 // evictLua removes one batch, folding its spend into the tombstones first
 // unless it was delivered or is dropped without spend (keepSpend 0).
+// A batch whose spend is kept so is named for an hour (Evicted): it has left the
+// spool without being delivered.
 // Shared by the put, evict and remove scripts.
 const evictLua = `
 local function evict(id, keepSpend)
@@ -147,6 +150,10 @@ local function evict(id, keepSpend)
         if want > 0 and (ttl < 0 or ttl < want) then redis.call('PEXPIRE', k, want) end
       end
     end
+    local gone = ARGV[1] .. 'ids'
+    redis.call('ZADD', gone, ARGV[2], id)
+    redis.call('ZREMRANGEBYSCORE', gone, '-inf', tonumber(ARGV[2]) - 3600000)
+    redis.call('PEXPIRE', gone, 3600000)
   end
   redis.call('ZREM', KEYS[2], id)
   redis.call('SREM', KEYS[3], id)
@@ -299,6 +306,29 @@ func (l *Lease) Release(ctx context.Context) {
 	})
 }
 
+// Keep renews the lease until release is called, which gives it up.
+func (l *Lease) Keep() (release func()) {
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		renew := time.NewTicker(LeaseTTL / 3)
+		defer renew.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-renew.C:
+				l.Renew(context.Background())
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		<-done
+		l.Release(context.Background())
+	}
+}
+
 // ErrLeaseLost is why a removal under a lease that is no longer held did
 // nothing.
 var ErrLeaseLost = errors.New("logspool: drain lease lost")
@@ -395,6 +425,51 @@ func (s *Store) Oldest(ctx context.Context, n int) ([]Stored, error) {
 	return out, err
 }
 
+// Waiting returns the ids of the batches that wait to be delivered.
+func (s *Store) Waiting(ctx context.Context) ([]string, error) {
+	var out []string
+	err := s.do(ctx, func(rdb redis.UniversalClient) error {
+		ids, err := rdb.ZRange(ctx, s.tKey(), 0, -1).Result()
+		if err != nil || len(ids) == 0 {
+			return err
+		}
+		done, err := rdb.SMembersMap(ctx, s.dKey()).Result()
+		if err != nil {
+			return err
+		}
+		out = undelivered(ids, done)
+		return nil
+	})
+	return out, err
+}
+
+// look reads, at one moment, which batches wait, which were dropped undelivered
+// in the last hour, and the tombstones of the current budget period.
+func (s *Store) look(ctx context.Context) (*Raw, error) {
+	r := &Raw{TombStart: PeriodStart(s.period, s.now()), lines: map[string][]SpendLine{}}
+	err := s.do(ctx, func(rdb redis.UniversalClient) error {
+		tx := rdb.TxPipeline()
+		spooled, done := tx.ZRange(ctx, s.tKey(), 0, -1), tx.SMembersMap(ctx, s.dKey())
+		dropped, tombs := tx.ZRange(ctx, s.tombPrefix()+"ids", 0, -1), tx.HGetAll(ctx, s.tombKey(r.TombStart))
+		if _, err := tx.Exec(ctx); err != nil {
+			return err
+		}
+		r.waiting, r.dropped = undelivered(spooled.Val(), done.Val()), dropped.Val()
+		var err error
+		r.Tombs, err = tombstones(tombs.Val())
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// undelivered are the spooled batches that are not marked as delivered.
+func undelivered(spooled []string, done map[string]struct{}) []string {
+	return slices.DeleteFunc(spooled, func(id string) bool { _, delivered := done[id]; return delivered })
+}
+
 // All returns every spooled batch.
 func (s *Store) All(ctx context.Context) ([]Stored, error) {
 	var out []Stored
@@ -403,6 +478,15 @@ func (s *Store) All(ctx context.Context) ([]Stored, error) {
 		if err != nil || len(ids) == 0 {
 			return err
 		}
+		out, err = s.read(ctx, rdb, ids)
+		return err
+	})
+	return out, err
+}
+
+// batches returns the spooled batches with these ids that have content.
+func (s *Store) batches(ctx context.Context, ids []string) (out []Stored, err error) {
+	err = s.do(ctx, func(rdb redis.UniversalClient) error {
 		out, err = s.read(ctx, rdb, ids)
 		return err
 	})
@@ -450,29 +534,25 @@ func (s *Store) read(ctx context.Context, rdb redis.UniversalClient, ids []strin
 	return out, nil
 }
 
-// Tombstones returns the spend kept from dropped batches for the budget
-// period that starts at start: field (org, key id, user id, model) to cost.
-func (s *Store) Tombstones(ctx context.Context, start time.Time) (map[string]float64, error) {
-	suffix := "total"
-	if s.period != "total" {
-		suffix = strconv.FormatInt(start.Unix(), 10)
+func (s *Store) tombKey(start time.Time) string {
+	if s.period == "total" {
+		return s.tombPrefix() + "total"
 	}
-	out := map[string]float64{}
-	err := s.do(ctx, func(rdb redis.UniversalClient) error {
-		vals, err := rdb.HGetAll(ctx, s.tombPrefix()+suffix).Result()
+	return s.tombPrefix() + strconv.FormatInt(start.Unix(), 10)
+}
+
+// tombstones parses the spend kept from dropped batches for a budget period:
+// field (org, key id, user id, model) to cost.
+func tombstones(vals map[string]string) (map[string]float64, error) {
+	out := make(map[string]float64, len(vals))
+	for f, v := range vals {
+		c, err := strconv.ParseFloat(v, 64)
 		if err != nil {
-			return err
+			return nil, fmt.Errorf("logspool: tombstone %q: %w", f, err)
 		}
-		for f, v := range vals {
-			c, err := strconv.ParseFloat(v, 64)
-			if err != nil {
-				return fmt.Errorf("logspool: tombstone %q: %w", f, err)
-			}
-			out[f] = c
-		}
-		return nil
-	})
-	return out, err
+		out[f] = c
+	}
+	return out, nil
 }
 
 // Stats are the spool's gauges.

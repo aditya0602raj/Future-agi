@@ -8,6 +8,8 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import axios, { endpoints } from "src/utils/axios";
 
+import { RELOAD_SETTINGS_KEY } from "../reloadSettings";
+
 const gw = endpoints.gateway;
 
 export const creditKeys = {
@@ -64,6 +66,12 @@ export function useSaveCreditSettings() {
     mutationFn: (body) => axios.put(gw.managedCreditSettings, body),
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: creditKeys.all }),
+    // The other form on the Billing page shows the same reload. Also after a
+    // refusal: the default card may be another one by now. Not returned: the
+    // answer to this save must not wait for that read.
+    onSettled: () => {
+      queryClient.invalidateQueries({ queryKey: RELOAD_SETTINGS_KEY });
+    },
   });
 }
 

@@ -27,6 +27,9 @@ type ToolCallBudgetStore struct{ client *Client }
 
 func NewToolCallBudgetStore(client *Client) *ToolCallBudgetStore { return &ToolCallBudgetStore{client} }
 
+// ErrToolCallsNeedRedis is every operation of a store that has no Redis.
+var ErrToolCallsNeedRedis = errors.New("tool-call limits need Redis, and this gateway has none")
+
 type ToolCallLimit struct {
 	Key   string
 	Limit int64
@@ -36,7 +39,7 @@ type ToolCallLimit struct {
 // Redis failures and must not count against the shared breaker.
 func (s *ToolCallBudgetStore) do(ctx context.Context, fn func(context.Context, redis.UniversalClient) error) error {
 	if s == nil || s.client == nil {
-		return errors.New("tool limits unavailable")
+		return ErrToolCallsNeedRedis
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 500*time.Millisecond)
 	defer cancel()
@@ -74,6 +77,26 @@ func (s *ToolCallBudgetStore) Rate(ctx context.Context, limits []ToolCallLimit) 
 		return e
 	})
 	return
+}
+
+// toolRateGiveBack takes one call from each counter that still runs, and keeps
+// its expiry.
+var toolRateGiveBack = redis.NewScript(`
+for _,key in ipairs(KEYS) do
+ if tonumber(redis.call('GET',key) or '0') > 0 then redis.call('DECR',key) end
+end
+return 0
+`)
+
+// GiveBack takes back what Rate added for a call that was refused after it.
+func (s *ToolCallBudgetStore) GiveBack(ctx context.Context, limits []ToolCallLimit) error {
+	keys, _ := limitArgs(limits)
+	if len(keys) == 0 {
+		return nil
+	}
+	return s.do(ctx, func(ctx context.Context, r redis.UniversalClient) error {
+		return toolRateGiveBack.Run(ctx, r, keys).Err()
+	})
 }
 
 // toolReserve: KEYS are calls, searches, state; ARGV are hold field, TTL,

@@ -202,6 +202,7 @@ const ScopedOrgConfigEditor = ({
   onSaved,
   savedReceipt = null,
   gatewayId,
+  onFindGateway,
   managedOffered,
   currentOrganizationId,
   gatewayCacheEnabled,
@@ -850,6 +851,8 @@ const ScopedOrgConfigEditor = ({
                 setDraft((d) => ({ ...d, tool_policy }))
               }
               ipAclOff={ipAclOff || null}
+              gatewayConfigQuery={gatewayConfigQuery}
+              onFindGateway={onFindGateway}
             />
           )}
           {shownTab === "alerting" && (
@@ -968,7 +971,12 @@ const ScopedOrgConfigEditor = ({
 // Remount the draft, receipt and in-flight callbacks together on a scope
 // change, while retaining them across explicit close/reopen in the same scope.
 export default function OrgConfigEditor(props) {
-  const { gatewayId, managedOffered } = useGatewayContext();
+  const {
+    gatewayId,
+    isLoading: gatewaysLoading,
+    managedOffered,
+    refreshGateways,
+  } = useGatewayContext();
   const { currentOrganizationId } = useOrganization();
   const receipt = props.savedReceipt;
   const savedReceipt =
@@ -982,6 +990,9 @@ export default function OrgConfigEditor(props) {
       {...props}
       savedReceipt={savedReceipt}
       gatewayId={gatewayId}
+      onFindGateway={
+        gatewayId || gatewaysLoading ? undefined : refreshGateways
+      }
       managedOffered={managedOffered}
       currentOrganizationId={currentOrganizationId}
     />

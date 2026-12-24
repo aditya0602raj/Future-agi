@@ -50,6 +50,6 @@ func openStateDir(ctx context.Context, cfg *config.Config, redisClient *redissta
 		slog.Warn(stateInMemoryWarning)
 		return nil
 	}
-	slog.Info("uploaded files and stored responses are kept in the state folder", "path", cfg.StateDir.Path, "max_bytes", cfg.StateDir.MaxBytes())
+	slog.Info("uploaded files, stored responses and undelivered request logs are kept in the state folder", "path", cfg.StateDir.Path, "max_bytes", cfg.StateDir.MaxBytes())
 	return root
 }

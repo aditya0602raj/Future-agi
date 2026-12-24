@@ -5,6 +5,7 @@ package statedir
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -26,7 +27,7 @@ const (
 	// BlockBytes is the smallest space a file takes on the usual file systems.
 	BlockBytes = 4 << 10
 	// maxHeaderBytes bounds the header line that Load reads into memory.
-	maxHeaderBytes = 1 << 20
+	maxHeaderBytes = 16 << 20
 )
 
 var (
@@ -45,8 +46,8 @@ var (
 	// limits say.
 	ErrDiskFull = errors.New("the disk of the state folder is full")
 
-	// errDamaged is why Load sets a record aside.
-	errDamaged = errors.New("the record is cut off or damaged")
+	// ErrDamaged is returned for a record that lost its end or its first line.
+	ErrDamaged = errors.New("the record is cut off or damaged")
 )
 
 // Root is the folder one running gateway keeps its state in.
@@ -98,12 +99,56 @@ func (r *Root) Close() error {
 	return r.lock.Close()
 }
 
+// Share is a subfolder for state that is not kept as records.
+type Share struct {
+	Path string
+	// MaxBytes is the most the subfolder may take. Its user sees to it.
+	MaxBytes int64
+
+	root *Root // the folder stays locked while a Share is in use, see Dir
+}
+
+// Share is the subfolder name, which may take percent of the folder's limit.
+func (r *Root) Share(name string, percent int64) Share {
+	return Share{Path: filepath.Join(r.path, name), MaxBytes: r.maxBytes * percent / 100, root: r}
+}
+
+// Secret is a random key that stays the same for as long as the folder does.
+// The first call makes it.
+func (r *Root) Secret(name string) ([]byte, error) {
+	d := &Dir{path: r.path}
+	path := filepath.Join(r.path, name)
+	key, err := os.ReadFile(path)
+	if err == nil && len(key) == sha256.Size {
+		return key, nil
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	key = make([]byte, sha256.Size)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	temp, err := d.writeTemp(key)
+	if err == nil {
+		err = os.Rename(temp, path)
+	}
+	if err != nil {
+		if temp != "" {
+			_ = os.Remove(temp)
+		}
+		return nil, err
+	}
+	return key, d.Sync()
+}
+
 // Dir opens the subfolder name, which may take percent of the folder's limit.
 func (r *Root) Dir(name string, percent int64) (*Dir, error) {
+	share := r.Share(name, percent)
 	d := &Dir{
 		root:     r,
-		path:     filepath.Join(r.path, name),
-		maxBytes: r.maxBytes * percent / 100,
+		path:     share.Path,
+		maxBytes: share.MaxBytes,
 		records:  make(map[string]record),
 		owners:   make(map[string]usage),
 	}
@@ -177,9 +222,20 @@ func Name(ids ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// RecordSize is the space that a record takes.
+func RecordSize(header, body []byte) int64 {
+	length := strconv.Itoa(len(body))
+	return SizeOnDisk(int64(len(length) + len(" ") + len(header) + len("\n") + len(body)))
+}
+
 // SizeOnDisk is the space that a file with size bytes takes.
 func SizeOnDisk(size int64) int64 {
 	return (size + BlockBytes - 1) / BlockBytes * BlockBytes
+}
+
+// Path is where the folder is.
+func (d *Dir) Path() string {
+	return d.path
 }
 
 // MaxBytes is the most the records may take together.
@@ -219,7 +275,7 @@ func (d *Dir) PutFor(owner, name string, header, body []byte) error {
 	line = append(line, header...)
 	line = append(line, '\n')
 
-	added := record{size: SizeOnDisk(int64(len(line) + len(body))), owned: true, owner: owner}
+	added := record{size: RecordSize(header, body), owned: true, owner: owner}
 	if err := d.reserve(name, added); err != nil {
 		return err
 	}
@@ -287,7 +343,7 @@ func (d *Dir) count(r record, sign int) {
 	d.owners[r.owner] = u
 }
 
-func (d *Dir) writeTemp(line, body []byte) (path string, err error) {
+func (d *Dir) writeTemp(parts ...[]byte) (path string, err error) {
 	f, err := os.CreateTemp(d.path, tempPrefix+"*")
 	if err != nil {
 		return "", err
@@ -297,7 +353,7 @@ func (d *Dir) writeTemp(line, body []byte) (path string, err error) {
 			err = closeErr
 		}
 	}()
-	for _, part := range [][]byte{line, body} {
+	for _, part := range parts {
 		if _, err := f.Write(part); err != nil {
 			return f.Name(), err
 		}
@@ -342,7 +398,7 @@ func (d *Dir) Open(name string) (header []byte, body *Body, err error) {
 	}()
 	line, err := bufio.NewReader(io.LimitReader(f, maxHeaderBytes)).ReadBytes('\n')
 	if errors.Is(err, io.EOF) {
-		return nil, nil, errDamaged
+		return nil, nil, ErrDamaged
 	}
 	if err != nil {
 		return nil, nil, err
@@ -350,14 +406,14 @@ func (d *Dir) Open(name string) (header []byte, body *Body, err error) {
 	length, header, _ := bytes.Cut(line[:len(line)-1], []byte{' '})
 	size, err := strconv.ParseInt(string(length), 10, 64)
 	if err != nil || size < 0 {
-		return nil, nil, errDamaged
+		return nil, nil, ErrDamaged
 	}
 	info, err := f.Stat()
 	if err != nil {
 		return nil, nil, err
 	}
 	if info.Size() != int64(len(line))+size {
-		return nil, nil, errDamaged
+		return nil, nil, ErrDamaged
 	}
 	if _, err := f.Seek(int64(len(line)), io.SeekStart); err != nil {
 		return nil, nil, err
@@ -428,7 +484,7 @@ func (d *Dir) Load(read func(name string, header []byte) (owner string, err erro
 		if err == nil {
 			body.Close()
 			owner, err = read(name, header)
-		} else if !errors.Is(err, errDamaged) {
+		} else if !errors.Is(err, ErrDamaged) {
 			failed, failedErr = failed+1, err
 			continue
 		}

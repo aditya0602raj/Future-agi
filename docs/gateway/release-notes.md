@@ -1039,9 +1039,7 @@ Embeddings traffic now counts against the organization's limits.
   reading the spend. That is cured for every period, the default one too: while a
   gateway reads the spend after its start, none of the gateways on that Redis
   sends waiting logs, and they take turns when a read takes long. Logs of new
-  calls are sent as always. Logs that the control plane took without the gateway
-  hearing of it, as when the gateway is killed at that moment, can still be
-  counted twice.
+  calls are sent as always.
 - A spend summary of the day, week or month before, as when the period ends
   during the read, is read again and not counted in the new period. This too
   holds for every period.
@@ -1412,6 +1410,62 @@ decision models, who gets 503 instead of 500. **What to do:** delete again when
 the gateway is back. The platform still shows the key or the workspace until
 then, and the gateway may already refuse the key, or some keys of the
 workspace.
+
+### Request logs survive a crash of the gateway without Redis
+
+- A gateway with a state folder (`AGENTCC_STATE_DIR`, set on the Standalone
+  install) now keeps there the request logs that the control plane has not
+  taken yet. Before, a gateway without Redis had them in memory: a kill lost
+  the last seconds, and a restart while the control plane was down lost all
+  that waited, with their spend.
+- After a restart the budgets count the recorded spend and that of the logs that
+  wait, also when the control plane comes back late. While the gateway reads the
+  recorded spend it sends no waiting logs, but for those that the control plane
+  may have already: a gateway was sending them when it was killed, or their send
+  got no answer. They go first. The control plane keeps one log for each request,
+  also when one is sent twice. When it does not take them at that moment, or
+  refuses them because of a wrong webhook secret, the budgets do not wait for it.
+  Such a log can then count twice until the next restart, and the gateway's log
+  says so. With Redis too, for the logs of every gateway that shares it.
+- The copy has no request or answer body and no headers, so a log that comes
+  back this way shows none, as with Redis. It does hold the client's address,
+  the user id, the key's name, metadata, and the text of errors and guardrail
+  results.
+- Records of tool calls (MCP) and their usage, of feedback and outcomes, and
+  the notice of unusual spend wait for the same send, but have no copy: a kill,
+  or a stop while the control plane is down, still loses them.
+- The logs may take a fifth of `AGENTCC_STATE_DIR_MAX_MB`, which all
+  organizations share. When that is full, the oldest are dropped, and the
+  gateway's log says so. After a restart, the spend of dropped logs counts
+  against budgets of the default period only. A full disk drops none that are
+  there already.
+- A batch that the control plane refuses with 400 or 413 no longer holds the
+  others up: it is sent in parts. Only a log that the control plane calls
+  malformed on its own (`invalid_log_batch`) is given up, with one error in the
+  gateway's log. With a state folder it is kept in `logs-refused`. The others
+  wait and are sent again, less and less often. A gateway that stops with
+  thousands of waiting logs saves them in batches that the control plane takes.
+  All of this holds with Redis too.
+- A slow disk holds a call up by at most a tenth of a second.
+- A power cut can still lose the last seconds: the copy is not forced to the
+  disk for each request.
+
+Proof: `TestLogsThatWaitedInAKilledGatewayAreDeliveredByTheNext`,
+`TestTheCopyOfALogEndsWithTheLog`,
+`TestFolderSpoolKeepsItsBatchesOverARestart`,
+`TestFullFolderSpoolDropsTheOldestAndKeepsItsSpend`,
+`TestSeedCountsWhatWaitedInAKilledGateway`,
+`TestSpooledLogsCountOnceWhenTheControlPlaneComesBackLate`,
+`TestALogWhoseDeliveryIsNotAnsweredYetCountsOnce`,
+`TestLogsThatArrivedBeforeTheKillCountOnce`,
+`TestWaitingLogsGoAlthoughTheSpendCannotBeRead`,
+`TestALogTheWebhookCallsMalformedDoesNotHoldTheOthersUp`,
+`TestALogTheWebhookRefusesWaitsAndDoesNotHoldTheOthersUp`,
+`TestTheStopSpoolsBatchesThatTheWebhookTakes`,
+`TestTheJournalDoesNotHoldCallsUp`.
+
+**Who notices:** nobody, unless the gateway is killed or the control plane is
+down. **What to do:** nothing.
 
 ### A gateway that stops answers and logs the requests that it cuts
 

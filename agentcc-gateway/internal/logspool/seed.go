@@ -2,6 +2,7 @@ package logspool
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -80,10 +81,12 @@ func (x *Spend) Empty() bool { return x == nil || len(x.Orgs) == 0 }
 // waited, and the tombstones of dropped batches for the period that held that
 // moment.
 type Raw struct {
-	// waiting are the ids of the batches, oldest first, and lines the spend of
-	// each: none for one that cannot be read or whose MAC is wrong.
+	// waiting are the batches as Waiting names them, oldest first, and lines the
+	// spend of each: none for one that cannot be read or whose MAC is wrong.
 	waiting []string
 	lines   map[string][]SpendLine
+	// Unsure is set when the webhook may have one of them (Batch.Unsure).
+	Unsure bool
 	// dropped are the batches that left the spool undelivered before that
 	// moment: their spend is in Tombs.
 	dropped   []string
@@ -95,60 +98,69 @@ type Raw struct {
 // its logs, and all of them together can be as large as the spool.
 const snapshotBatches = 4
 
-// Snapshot reads the spool's spend. It reads each batch once and keeps only its
-// spend: those that last has, an earlier Snapshot or nil, are not read again. A
-// batch that is delivered while the spend summary is read may be in the summary
-// or not: see Delivered.
-func (s *Store) Snapshot(ctx context.Context, last *Raw, keys ...[]byte) (*Raw, error) {
-	var read, lost map[string][]SpendLine
+// snapshot is the Snapshot of a store. look is what the store holds at one
+// moment, without the spend of the batches, and read the spend of the batches
+// with these names, but for those whose content is not there. Each batch is read
+// once and only its spend is kept: those that last has are not read again. A batch
+// that is delivered while the spend summary is read may be in the summary or not:
+// see Delivered.
+func snapshot(ctx context.Context, last *Raw, look func(context.Context) (*Raw, error),
+	read func(ctx context.Context, names []string) (map[string][]SpendLine, error)) (*Raw, error) {
+	var known, lost map[string][]SpendLine
 	if last != nil {
-		read = last.lines
+		known = last.lines
 	}
 	for {
-		r, err := s.look(ctx)
+		r, err := look(ctx)
 		if err != nil {
 			return nil, err
 		}
+		r.lines = map[string][]SpendLine{}
 		var unread []string
-		for _, id := range r.waiting {
-			if lines, ok := read[id]; ok {
-				r.lines[id] = lines
-			} else if _, ok := lost[id]; ok {
-				r.lines[id] = nil // it waits still, so its content is lost
+		for _, name := range r.waiting {
+			if lines, ok := known[name]; ok {
+				r.lines[name] = lines
+			} else if _, ok := lost[name]; ok {
+				r.lines[name] = nil // it waits still, so its content is lost
 			} else {
-				unread = append(unread, id)
+				unread = append(unread, name)
 			}
 		}
 		if len(unread) == 0 {
 			return r, nil
 		}
-		read, lost = r.lines, map[string][]SpendLine{}
-		for ids := range slices.Chunk(unread, snapshotBatches) {
-			batches, err := s.batches(ctx, ids)
+		known, lost = r.lines, map[string][]SpendLine{}
+		for names := range slices.Chunk(unread, snapshotBatches) {
+			lines, err := read(ctx, names)
 			if err != nil {
 				return nil, err
 			}
-			for _, id := range ids {
-				lost[id] = nil
-			}
-			for _, st := range batches {
-				delete(lost, st.ID)
-				read[st.ID] = nil
-				if st.Batch != nil && st.Batch.Verify(keys...) {
-					read[st.ID] = st.Batch.Spend
+			for _, name := range names {
+				if _, ok := lines[name]; !ok {
+					lost[name] = nil
 				}
 			}
+			maps.Copy(known, lines)
 		}
 		// Batches can have left the spool meanwhile, so it looks again.
 	}
 }
 
+// countedSpend is the spend of a batch that counts: none when its MAC is wrong.
+func countedSpend(b *Batch, keys [][]byte) []SpendLine {
+	if b == nil || !b.Verify(keys...) {
+		return nil
+	}
+	return b.Spend
+}
+
 // Delivered reports whether a batch that waited before r was read (Waiting) has
-// been delivered since: it waits no more, and its spend is not kept in Tombs.
+// been delivered since, wholly or in part: it waits no more under that name, and
+// its spend is not kept in Tombs.
 func (r *Raw) Delivered(before []string) bool {
-	return slices.ContainsFunc(before, func(id string) bool {
-		_, waits := r.lines[id]
-		return !waits && !slices.Contains(r.dropped, id)
+	return slices.ContainsFunc(before, func(name string) bool {
+		_, waits := r.lines[name]
+		return !waits && !slices.Contains(r.dropped, name)
 	})
 }
 

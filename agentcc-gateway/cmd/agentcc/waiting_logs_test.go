@@ -263,8 +263,8 @@ func TestCallsAreServedWhileManyWaitingLogsAreDelivered(t *testing.T) {
 func TestThePauseLastsUntilTheLastReadEnds(t *testing.T) {
 	redis, _, _ := fourWaitingCalls(t)
 	waiting, ctx := newWaitingLogs(redis.logs, seedSpoolKey), context.Background()
-	first := waiting.pause(ctx)
-	second := waiting.pause(ctx)
+	first, _ := waiting.pause(ctx)
+	second, _ := waiting.pause(ctx)
 	first()
 	if lease, err := redis.logs.Acquire(ctx); err != nil || lease != nil {
 		t.Errorf("logs can be delivered during the second read (%v)", err)
@@ -290,7 +290,7 @@ func TestReadsLeaveTheDeliveriesTheirTurn(t *testing.T) {
 		reads.Go(func() {
 			time.Sleep(time.Duration(i) * 20 * time.Millisecond)
 			for ctx.Err() == nil {
-				resume := waiting.pause(ctx)
+				resume, _ := waiting.pause(ctx)
 				time.Sleep(60 * time.Millisecond)
 				resume()
 			}

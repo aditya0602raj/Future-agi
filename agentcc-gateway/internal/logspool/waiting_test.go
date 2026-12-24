@@ -128,12 +128,12 @@ func TestSnapshotReadsEachBatchOnceAndFewAtATime(t *testing.T) {
 // Batches leave the spool also while Snapshot reads them.
 func TestABatchThatLeavesDuringTheSnapshotCountsOnce(t *testing.T) {
 	for name, tc := range map[string]struct {
-		leave     func(*Lease, context.Context, string) error
+		leave     func(Lease, context.Context, string) error
 		delivered bool
 		spend     float64
 	}{
-		"dropped, its spend is kept": {(*Lease).Evict, false, 6},
-		"delivered":                  {(*Lease).Delivered, true, 5},
+		"dropped, its spend is kept": {Lease.Evict, false, 6},
+		"delivered":                  {Lease.Delivered, true, 5},
 	} {
 		for _, which := range []int{0, 5} { // read before that, or not yet
 			t.Run(name+" "+strconv.Itoa(which), func(t *testing.T) {
@@ -163,11 +163,15 @@ func TestABatchThatLeavesDuringTheSnapshotCountsOnce(t *testing.T) {
 						}
 					}
 				}))
+				before, err := store.Waiting(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
 				raw, err := store.Snapshot(ctx, nil, testKey)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got := raw.Delivered(ids); got != tc.delivered {
+				if got := raw.Delivered(before); got != tc.delivered {
 					t.Errorf("Delivered() = %v, want %v", got, tc.delivered)
 				}
 				if got := raw.Spend("daily", PeriodStart("daily", now)).Orgs["org"].TotalSpend; got != tc.spend {

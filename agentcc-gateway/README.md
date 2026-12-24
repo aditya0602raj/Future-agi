@@ -360,7 +360,7 @@ Startup defaults to warn-only (`redis.require_durable: false`). Set `redis.requi
 
 ### State without Redis
 
-A gateway without Redis keeps uploaded files and stored responses in a folder on disk, so that a restart, also after a crash or a kill, does not lose them:
+A gateway without Redis keeps uploaded files, stored responses and the request logs it could not deliver yet in a folder on disk, so that a restart, also after a crash or a kill, does not lose them:
 
 ```yaml
 state_dir:
@@ -373,6 +373,11 @@ state_dir:
 - Responses may take a fifth, and one organization's responses a tenth. They expire 24 hours after they were made. A response that does not fit is kept in memory only, and the log says so.
 - Every limit counts the space on the disk: a file or a response takes at least 4 KB.
 - A background response that its provider had not finished when the gateway stopped cannot be fetched afterwards. It can still be continued with `previous_response_id`.
+- Request logs may take a fifth, which all organizations share. The gateway sends them to the control plane every few seconds; until then, and while the control plane does not answer, a copy waits in the folder. When there is no more room, the oldest go. After a restart, their spend still counts against budgets of the default period (`budgets.default_period`), and not against those of another one.
+- After a restart, budgets count the recorded spend and that of the waiting logs. While the gateway reads the recorded spend it sends no waiting logs, but for those that the control plane may have already: a gateway was sending them when it was killed, or their send got no answer. They go first. The control plane keeps one log for each request; for an organization whose log storage is off it knows a request again for 24 hours, from its cache. When it does not take them at that moment, also when it refuses them because of a wrong webhook secret, the budgets do not wait: such a log can then count twice until the next restart, and the gateway's log says so once.
+- The copy of a log holds the client's address, the user id, the key's name, the metadata of the call, the model, tokens and cost, and the text of errors and of guardrail results, which can quote the request. It holds no request or answer body and no headers.
+- A log that the control plane calls malformed on its own (400 with the code `invalid_log_batch`) is not sent again. The gateway logs one error and keeps it in `logs-refused`, up to a hundredth of `max_mb`. Nothing reads that folder: delete it when you have looked at it. One that it refuses in another way, as with a wrong webhook secret, waits and is sent again, after 30 seconds at first and every half hour in the end.
+- `logs.key` in the folder is the key that the waiting logs are sealed with, unless `AGENTCC_LOGSPOOL_KEY` is set. Without it, or with another key, the gateway drops the logs that wait, with an error for each batch.
 - One gateway uses a folder. A second one that names it waits up to 60 seconds for the first to stop, before it serves anybody, and then runs without the folder. The log says both. Several replicas need Redis.
 - With Redis the folder is not used, and nothing is copied from one to the other: after a move to Redis, the files and responses in the folder answer 404 until the gateway runs without Redis again. Download what you still need first.
 - Files and responses belong to the organization: every key of it can list, read and delete them, whatever its workspace.
@@ -383,9 +388,11 @@ state_dir:
     head -n 1 "$f" | grep -qF '"org_id":"ORGANIZATION_ID"' && rm "$f"
   done
   ```
-- A record that is damaged is never given out. The gateway moves it to `files/unreadable` or `responses/unreadable` at the next start and logs one line. Those take no part in the limits; delete them when you do not need them.
+
+  `logs`, `log-journal` and `logs-refused` hold the request logs of all organizations together. The first two are empty again once the control plane has taken what waits; delete `logs-refused`.
+- A record that is damaged is never given out. The gateway moves it to `files/unreadable`, `responses/unreadable` or `logs/unreadable` at the next start and logs one line; a part of `log-journal` that cannot be read gets the ending `.unreadable`. Those take no part in the limits, but for a part of `log-journal`, which takes room there until it is deleted. Delete them when you do not need them.
 - On Windows a state folder is not supported: the gateway says so and keeps this state in memory.
-- Only the gateway's user can read the folder. It holds uploads and answers as they are, so protect its backups.
+- Only the gateway's user can read the folder. It holds uploads, answers and the waiting logs as they are, so protect its backups.
 
 ### 🎬 Video generation
 

@@ -134,7 +134,7 @@ type restartedGateway struct {
 // gatewayRedis is what a gateway keeps in Redis; the zero value has none.
 type gatewayRedis struct {
 	counters *redisstate.BudgetStore
-	logs     *logspool.Store
+	logs     logspool.Spool
 }
 
 // bootGateway starts a gateway with the settings of orgs: all there are when

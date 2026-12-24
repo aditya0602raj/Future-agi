@@ -14125,6 +14125,42 @@ export const AgentccOrgConfigsListResponse = zod.object({
       change_description: zod.string().optional(),
       created_at: zod.iso.datetime({ offset: true }).optional(),
       updated_at: zod.iso.datetime({ offset: true }).optional(),
+      created_by_name: zod
+        .union([
+          zod
+            .string()
+            .min(1)
+            .describe(
+              "Who saved the version, by the same rule as last_activation.by.",
+            ),
+          zod.null(),
+        ])
+        .optional(),
+      last_activation: zod
+        .union([
+          zod
+            .object({
+              at: zod.iso.datetime({ offset: true }),
+              by: zod.union([
+                zod
+                  .string()
+                  .min(1)
+                  .describe(
+                    "The person's name, or the email of an account without one. Null for readers who are no Owner or Admin, and when the account no longer exists.",
+                  ),
+                zod.null(),
+              ]),
+              from_version: zod.union([
+                zod.number().describe("The version that was in use before."),
+                zod.null(),
+              ]),
+            })
+            .describe(
+              "The last time the version was put back into use, null when it never was.",
+            ),
+          zod.null(),
+        ])
+        .optional(),
     }),
   ),
   next_before_version: zod
